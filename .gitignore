@@ -1,0 +1,22 @@
+# Swift & Build Artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+
+# Local ProDock Runtime State & Backups (Never Commit)
+.prodock/
+*.prodock-bak
+
+# Local Agent Private Configs / Worktrees
+.claude/
+.codex/
+.gemini/
+.opencode/
