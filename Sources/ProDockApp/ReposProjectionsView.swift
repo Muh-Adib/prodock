@@ -51,6 +51,14 @@ struct ReposProjectionsView: View {
                 MoveProjectSheetView(project: project, viewModel: viewModel)
             }
         }
+        .sheet(isPresented: $viewModel.showScratchTrashSheet) {
+            ScratchTrashPreviewSheetView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showScratchInspectSheet) {
+            if let detail = viewModel.inspectedScratchDetail {
+                ScratchInspectDetailSheetView(detail: detail, viewModel: viewModel)
+            }
+        }
     }
 
     private var headerStage: some View {
@@ -238,7 +246,7 @@ struct ReposProjectionsView: View {
             Section {
                 if viewModel.scratchSnapshot.items.isEmpty {
                     HStack {
-                        Text("Klik untuk memindai folder scratch agen tersembunyi (~/.gemini/antigravity/scratch, ~/.troupe, dll).")
+                        Text("Klik untuk memindai & menyortir folder scratch agen (~/.gemini/antigravity/scratch, ~/.troupe, dll).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -249,37 +257,112 @@ struct ReposProjectionsView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    ForEach(viewModel.scratchSnapshot.items) { scratch in
-                        HStack {
-                            Image(systemName: scratch.isGitRepo ? "externaldrive.badge.timemachine" : "sparkles")
-                                .foregroundStyle(ModuleAccent.reposProjections.color)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(scratch.name)
-                                        .font(.caption.weight(.semibold))
-                                    StatusPill(text: scratch.sourceLabel, color: .secondary)
-                                    if scratch.isGitRepo {
-                                        StatusPill(text: "GIT", color: ModuleAccent.healthLogs.color)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Picker("Urutkan:", selection: $viewModel.scratchSort) {
+                                ForEach(ScratchSortOption.allCases, id: \.self) { opt in
+                                    Text(opt.displayName).tag(opt)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 175)
+
+                            Picker("Filter:", selection: $viewModel.scratchFilter) {
+                                ForEach(ScratchFilterOption.allCases, id: \.self) { f in
+                                    Text(f.displayName).tag(f)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 145)
+
+                            Spacer()
+
+                            IconActionButton(
+                                systemImage: "wand.and.stars",
+                                tooltip: "Pilih otomatis item berstatus Kandidat Trash / Versi Lama"
+                            ) {
+                                viewModel.selectRecommendedTrashScratch()
+                            }
+
+                            if !viewModel.selectedScratchIDs.isEmpty {
+                                Button("Trash (\(viewModel.selectedScratchIDs.count))") {
+                                    viewModel.showScratchTrashSheet = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        ForEach(viewModel.displayedScratchItems) { scratch in
+                            let isSelected = viewModel.selectedScratchIDs.contains(scratch.id)
+                            HStack(spacing: 8) {
+                                Button {
+                                    viewModel.toggleScratchSelection(scratch.id)
+                                } label: {
+                                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                        .foregroundStyle(isSelected ? .orange : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(scratch.name)
+                                            .font(.caption.weight(.semibold))
+                                        StatusPill(
+                                            text: "\(scratch.recommendation.badgeText) \(scratch.confidenceScore)%",
+                                            color: scratchBadgeColor(scratch.recommendation)
+                                        )
+                                        if scratch.isGitRepo {
+                                            StatusPill(text: "GIT", color: ModuleAccent.healthLogs.color)
+                                        }
+                                    }
+                                    Text(scratch.reasons.first ?? scratch.suggestedAction)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(DiskSpaceInfo.formatBytes(scratch.sizeBytes))
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        .monospacedDigit()
+                                    Text("\(scratch.ageDays)h · \(scratch.sourceLabel)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                if scratch.isDirectory {
+                                    IconActionButton(
+                                        systemImage: "doc.text.magnifyingglass",
+                                        tooltip: "Inspeksi isi & subfolder duplikat"
+                                    ) {
+                                        viewModel.inspectScratchItem(scratch)
                                     }
                                 }
-                                Text(scratch.suggestedAction)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+
+                                if scratch.recommendation == .adoptToPool {
+                                    IconActionButton(
+                                        systemImage: "externaldrive.badge.plus",
+                                        tooltip: "Salin aman ke Storage Pool eksternal"
+                                    ) {
+                                        viewModel.adoptScratchItemToExternalPool(scratch)
+                                    }
+                                }
+
+                                IconActionButton(systemImage: "folder", tooltip: "Tampilkan di Finder") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: scratch.path)])
+                                }
                             }
-                            Spacer()
-                            Text(DiskSpaceInfo.formatBytes(scratch.sizeBytes))
-                                .font(.system(.caption2, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                            IconActionButton(systemImage: "folder", tooltip: "Tampilkan di Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: scratch.path)])
-                            }
+                            .padding(.vertical, 2)
                         }
                     }
                 }
             } header: {
                 HStack {
-                    Text("Agent Scratch Radar (\(viewModel.scratchSnapshot.items.count))")
+                    Text("Agent Scratch Triage (\(viewModel.scratchSnapshot.items.count) · Reclaimable \(DiskSpaceInfo.formatBytes(viewModel.scratchSnapshot.reclaimableTrashBytes)))")
                     Spacer()
                     Button(viewModel.isScanningScratch ? "Memindai..." : "Refresh") {
                         viewModel.scanAgentScratch()
@@ -675,5 +758,153 @@ struct MoveProjectSheetView: View {
         }
         .padding(20)
         .frame(width: 480)
+    }
+
+}
+
+private func scratchBadgeColor(_ kind: ScratchRecommendationKind) -> Color {
+    switch kind {
+    case .safeTrashCandidate: return .orange
+    case .supersededVersion: return .orange
+    case .duplicateOfIndexedRepo: return ModuleAccent.contextRoadmap.color
+    case .adoptToPool: return ModuleAccent.reposProjections.color
+    case .reviewManual: return .secondary
+    case .keepActiveProject: return ModuleAccent.healthLogs.color
+    }
+}
+
+struct ScratchTrashPreviewSheetView: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        let targets = viewModel.scratchSnapshot.items.filter { viewModel.selectedScratchIDs.contains($0.id) }
+        let totalBytes = targets.reduce(Int64(0)) { $0 + $1.sizeBytes }
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "trash.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pratinjau Pemindahan ke macOS Trash")
+                        .font(.headline)
+                    Text("Aman & dapat dipulihkan via macOS Trash. ProDock memastikan nol Active Holder dan melindungi proyek aktif (<7 hari).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            List(targets) { item in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.name)
+                                .font(.caption.weight(.semibold))
+                            StatusPill(text: item.recommendation.badgeText, color: scratchBadgeColor(item.recommendation))
+                        }
+                        Text(item.reasons.first ?? item.path)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(DiskSpaceInfo.formatBytes(item.sizeBytes))
+                        .font(.system(.caption, design: .monospaced))
+                        .monospacedDigit()
+                }
+            }
+            .frame(height: 210)
+            .cornerRadius(ConcentricRadius.inner)
+
+            HStack {
+                Text("Total akan dipindahkan ke Trash: \(DiskSpaceInfo.formatBytes(totalBytes))")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("Batal") {
+                    viewModel.showScratchTrashSheet = false
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+
+                Button("Pindah ke Trash Sekarang") {
+                    viewModel.trashSelectedScratchItems()
+                }
+                .buttonStyle(CapsuleActionButtonStyle(tint: .orange))
+                .disabled(targets.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 540)
+    }
+}
+
+struct ScratchInspectDetailSheetView: View {
+    let detail: ScratchDetailInspection
+    @ObservedObject var viewModel: AppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.title2)
+                    .foregroundStyle(ModuleAccent.reposProjections.color)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(detail.item.name)
+                            .font(.headline)
+                        StatusPill(
+                            text: "\(detail.item.recommendation.badgeText) \(detail.item.confidenceScore)%",
+                            color: scratchBadgeColor(detail.item.recommendation)
+                        )
+                    }
+                    Text("\(detail.item.path) · \(detail.item.fileCount) berkas · Usia \(detail.item.ageDays) hari")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if !detail.item.reasons.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(detail.item.reasons, id: \.self) { reason in
+                        Text("• \(reason)")
+                            .font(.caption)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: ConcentricRadius.inner).fill(Color(nsColor: .controlBackgroundColor)))
+            }
+
+            List(detail.topChildren) { child in
+                HStack {
+                    Image(systemName: child.isDirectory ? "folder.fill" : "doc")
+                        .foregroundStyle(child.isIndexedDuplicate ? ModuleAccent.contextRoadmap.color : .secondary)
+                    Text(child.name)
+                        .font(.caption.weight(.medium))
+                    if child.isIndexedDuplicate {
+                        StatusPill(text: "SUDAH ADA DI REPO INDEX", color: ModuleAccent.contextRoadmap.color)
+                    }
+                    Spacer()
+                    Text(DiskSpaceInfo.formatBytes(child.sizeBytes))
+                        .font(.system(.caption2, design: .monospaced))
+                        .monospacedDigit()
+                }
+            }
+            .frame(height: 220)
+            .cornerRadius(ConcentricRadius.inner)
+
+            HStack {
+                Text("Menampilkan \(detail.topChildren.count) dari \(detail.totalChildCount) isi langsung.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Tutup") {
+                    viewModel.showScratchInspectSheet = false
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+            }
+        }
+        .padding(20)
+        .frame(width: 540)
     }
 }

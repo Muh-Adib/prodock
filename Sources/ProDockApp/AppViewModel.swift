@@ -220,9 +220,16 @@ public final class AppViewModel: ObservableObject {
     @Published public var isScanningSessions: Bool = false
     @Published public var isArchivingSessions: Bool = false
 
-    // Agent Scratch Radar State (ADR-0007)
+    // Agent Scratch Radar & Smart Triage State (ADR-0007)
     @Published public var scratchSnapshot: ScratchAuditSnapshot = ScratchAuditSnapshot()
     @Published public var isScanningScratch: Bool = false
+    @Published public var scratchSort: ScratchSortOption = .junkLikelihood
+    @Published public var scratchFilter: ScratchFilterOption = .all
+    @Published public var selectedScratchIDs: Set<String> = []
+    @Published public var showScratchTrashSheet: Bool = false
+    @Published public var showScratchInspectSheet: Bool = false
+    @Published public var inspectedScratchDetail: ScratchDetailInspection?
+    @Published public var lastScratchTrashOutcome: ScratchTrashOutcome?
 
     // Debug Log Filter State
     @Published public var logFilterLevel: LogLevel? = nil
@@ -983,16 +990,94 @@ public final class AppViewModel: ObservableObject {
         refreshDebugLogs()
     }
 
+    public var displayedScratchItems: [AgentScratchItem] {
+        ScratchAuditSnapshot.sortItems(scratchSnapshot.filtered(by: scratchFilter), by: scratchSort)
+    }
+
     public func scanAgentScratch() {
         guard !isScanningScratch else { return }
         isScanningScratch = true
         let currentConfig = config
+        let currentProjects = repoIndex.projects
+        let sortOption = scratchSort
         ioQueue.submit(name: "Audit Folder Scratch Agen") { [scratchAuditor] in
-            scratchAuditor.scanScratch(config: currentConfig)
+            scratchAuditor.scanScratch(config: currentConfig, indexedProjects: currentProjects, sortBy: sortOption)
         } completion: { [weak self] snap in
             DispatchQueue.main.async {
-                self?.scratchSnapshot = snap
-                self?.isScanningScratch = false
+                guard let self else { return }
+                self.scratchSnapshot = snap
+                self.selectedScratchIDs = self.selectedScratchIDs.intersection(Set(snap.items.map(\.id)))
+                self.isScanningScratch = false
+                self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func toggleScratchSelection(_ id: String) {
+        if selectedScratchIDs.contains(id) {
+            selectedScratchIDs.remove(id)
+        } else {
+            selectedScratchIDs.insert(id)
+        }
+    }
+
+    public func selectRecommendedTrashScratch() {
+        let ids = scratchSnapshot.items.filter(\.isTrashRecommended).map(\.id)
+        selectedScratchIDs.formUnion(ids)
+    }
+
+    public func inspectScratchItem(_ item: AgentScratchItem) {
+        let currentProjects = repoIndex.projects
+        ioQueue.submit(name: "Inspeksi Detail \(item.name)") { [scratchAuditor] in
+            scratchAuditor.inspectItemDetail(item: item, indexedProjects: currentProjects)
+        } completion: { [weak self] detail in
+            DispatchQueue.main.async {
+                self?.inspectedScratchDetail = detail
+                self?.showScratchInspectSheet = true
+            }
+        }
+    }
+
+    public func trashSelectedScratchItems() {
+        let ids = selectedScratchIDs
+        let snap = scratchSnapshot
+        let currentConfig = config
+        guard !ids.isEmpty else { return }
+        showScratchTrashSheet = false
+        ioQueue.submit(name: "Pindahkan Scratch Terpilih ke Trash") { [scratchAuditor] in
+            scratchAuditor.trashScratchItems(itemIDs: ids, from: snap, config: currentConfig, allowActive: false, dryRun: false)
+        } completion: { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.lastScratchTrashOutcome = outcome
+                self.selectedScratchIDs.removeAll()
+                self.banner = BannerFeedback(isError: !outcome.errors.isEmpty, message: outcome.summaryMessage)
+                self.scanAgentScratch()
+                self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func adoptScratchItemToExternalPool(_ item: AgentScratchItem) {
+        guard let targetPool = externalSnapshots.first(where: \.targetMounted)?.pool
+            ?? config.storagePools.first(where: { $0.enabled && $0.kind != .internalPool }) else {
+            banner = BannerFeedback(isError: true, message: "Belum ada Storage Pool eksternal ter-mount sebagai tujuan adopsi.")
+            return
+        }
+        let currentConfig = config
+        ioQueue.submit(name: "Adopsi '\(item.name)' ke \(targetPool.name)", poolName: targetPool.name) { [scratchAuditor] in
+            scratchAuditor.adoptScratchItem(
+                item: item,
+                toPool: targetPool,
+                config: currentConfig,
+                initGit: !item.isGitRepo,
+                removeOriginal: false
+            )
+        } completion: { [weak self] outcome in
+            DispatchQueue.main.async {
+                self?.banner = BannerFeedback(isError: !outcome.success, message: outcome.message)
+                self?.scanAgentScratch()
+                self?.scanRepoIndex()
                 self?.refreshDebugLogs()
             }
         }

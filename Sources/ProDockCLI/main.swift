@@ -16,8 +16,9 @@ private func printUsage() {
       prodock repo sync [--apply]
       prodock repo trace <project>
       prodock repo move <project> --to <pool>
-      prodock repo scratch
+      prodock repo scratch [--sort junk|size|age|name] [--filter all|trash|duplicates|adopt|review]
       prodock repo adopt <nama-atau-path> --to <pool> [--init-git] [--remove-original]
+      prodock triage [--sort junk|size|age|name] [--filter ...] [--inspect <name>] [--trash-candidates [--apply]]
       prodock resolve <project> [--json]
       prodock config projection-mode [registry|eject-clean|static]
       prodock cache scan [--deep]
@@ -52,6 +53,99 @@ private func findProject(query: String, in projects: [IndexedProject]) -> Indexe
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return projects.first(where: { $0.name.lowercased() == q })
         ?? projects.first(where: { $0.name.lowercased().contains(q) })
+}
+
+private func runScratchTriageCLI(
+    subArgs: [String],
+    config: ProDockConfig,
+    repoStore: RepoIndexStore,
+    scratchAuditor: AgentScratchAuditor
+) {
+    var sortOption: ScratchSortOption = .junkLikelihood
+    if let sIdx = subArgs.firstIndex(of: "--sort"), sIdx + 1 < subArgs.count,
+       let parsed = ScratchSortOption.fromCLI(subArgs[sIdx + 1]) {
+        sortOption = parsed
+    }
+    var filterOption: ScratchFilterOption = .all
+    if let fIdx = subArgs.firstIndex(of: "--filter"), fIdx + 1 < subArgs.count,
+       let parsed = ScratchFilterOption.fromCLI(subArgs[fIdx + 1]) {
+        filterOption = parsed
+    }
+
+    let idx = repoStore.load()
+    let snap = scratchAuditor.scanScratch(
+        config: config,
+        indexedProjects: idx.projects,
+        sortBy: sortOption
+    )
+
+    if let iIdx = subArgs.firstIndex(of: "--inspect"), iIdx + 1 < subArgs.count {
+        let query = subArgs[iIdx + 1]
+        guard let item = snap.items.first(where: {
+            $0.path == query || $0.name.caseInsensitiveCompare(query) == .orderedSame
+        }) ?? snap.items.first(where: { $0.name.lowercased().contains(query.lowercased()) }) else {
+            fputs("Item scratch '\(query)' tidak ditemukan.\n", stderr)
+            exit(1)
+        }
+        let detail = scratchAuditor.inspectItemDetail(item: item, indexedProjects: idx.projects)
+        print("Inspeksi Detail: \(item.name) [\(item.recommendation.badgeText) · \(item.confidenceScore)%]")
+        print("  Path    : \(item.path)")
+        print("  Sumber  : \(item.sourceLabel) · Usia: \(item.ageDays) hari · Ukuran: \(DiskSpaceInfo.formatBytes(item.sizeBytes))")
+        print("  Git     : \(item.isGitRepo ? "YA" : "TIDAK") · FileCount: \(item.fileCount) · Artifact: \(DiskSpaceInfo.formatBytes(item.artifactBytes))")
+        for r in item.reasons {
+            print("  Alasan  : \(r)")
+        }
+        if !detail.topChildren.isEmpty {
+            print("  Isi Terbesar (\(detail.topChildren.count) dari \(detail.totalChildCount)):")
+            for c in detail.topChildren {
+                let kindTag = c.isDirectory ? "[DIR]" : "[FILE]"
+                let dupTag = c.isIndexedDuplicate ? " [DUPLIKAT DI REPO INDEX]" : ""
+                print("    - \(DiskSpaceInfo.formatBytes(c.sizeBytes)) | \(kindTag) \(c.name)\(dupTag)")
+            }
+        }
+        return
+    }
+
+    if subArgs.contains("--trash-candidates") {
+        let apply = subArgs.contains("--apply")
+        let candidates = snap.items.filter(\.isTrashRecommended)
+        let ids = Set(candidates.map(\.id))
+        let outcome = scratchAuditor.trashScratchItems(
+            itemIDs: ids,
+            from: snap,
+            config: config,
+            allowActive: false,
+            dryRun: !apply
+        )
+        print(outcome.summaryMessage)
+        for p in outcome.trashedPaths {
+            let matched = candidates.first(where: { $0.path == p })
+            print("  - [\(matched?.recommendation.badgeText ?? "TRASH")] \(DiskSpaceInfo.formatBytes(matched?.sizeBytes ?? 0)) | \(matched?.name ?? p)")
+            if let reason = matched?.reasons.first {
+                print("      Alasan: \(reason)")
+            }
+        }
+        for e in outcome.errors {
+            print("  ! \(e)")
+        }
+        if !apply && !candidates.isEmpty {
+            print("Tambahkan '--apply' untuk memindahkan kandidat di atas secara aman ke macOS Trash (dapat dipulihkan).")
+        }
+        return
+    }
+
+    let listed = ScratchAuditSnapshot.sortItems(snap.filtered(by: filterOption), by: sortOption)
+    print("ProDock Smart Scratch Triage (\(listed.count) dari \(snap.items.count) item, total \(DiskSpaceInfo.formatBytes(snap.totalBytes)), kandidat Trash \(DiskSpaceInfo.formatBytes(snap.reclaimableTrashBytes))):")
+    print("  Urutan: \(sortOption.displayName) · Filter: \(filterOption.displayName)")
+    for item in listed {
+        let gitTag = item.isGitRepo ? "[GIT]" : (item.isDirectory ? "[DIR]" : "[FILE]")
+        print("  - [\(item.recommendation.badgeText) \(item.confidenceScore)%] \(gitTag) \(DiskSpaceInfo.formatBytes(item.sizeBytes)) | \(item.name) (\(item.ageDays)h)")
+        print("      Path  : \(item.path)")
+        if let reason = item.reasons.first {
+            print("      Alasan: \(reason)")
+        }
+        print("      Saran : \(item.suggestedAction)")
+    }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -306,14 +400,7 @@ case "repo":
         exit(outcome.success ? 0 : 1)
 
     case "scratch":
-        let snap = scratchAuditor.scanScratch(config: config)
-        print("ProDock Agent Scratch Radar (\(snap.items.count) item tersembunyi, total \(DiskSpaceInfo.formatBytes(snap.totalBytes))):")
-        for item in snap.items {
-            let tag = item.isGitRepo ? "[GIT]" : (item.isDirectory ? "[DIR]" : "[FILE]")
-            print("  - [\(item.sourceLabel)] \(tag) \(DiskSpaceInfo.formatBytes(item.sizeBytes)) | \(item.name)")
-            print("      Path : \(item.path)")
-            print("      Saran: \(item.suggestedAction)")
-        }
+        runScratchTriageCLI(subArgs: subArgs, config: config, repoStore: repoStore, scratchAuditor: scratchAuditor)
 
     case "adopt":
         guard let targetQuery = subArgs.first,
@@ -329,7 +416,7 @@ case "repo":
             fputs("Storage Pool '\(poolQuery)' tidak ditemukan.\n", stderr)
             exit(1)
         }
-        let snap = scratchAuditor.scanScratch(config: config)
+        let snap = scratchAuditor.scanScratch(config: config, indexedProjects: repoStore.load().projects)
         guard let item = snap.items.first(where: {
             $0.path == targetQuery || $0.name.caseInsensitiveCompare(targetQuery) == .orderedSame
         }) ?? snap.items.first(where: { $0.name.lowercased().contains(targetQuery.lowercased()) }) else {
@@ -354,6 +441,11 @@ case "repo":
         printUsage()
         exit(2)
     }
+
+case "triage":
+    let subArgs = Array(args.dropFirst())
+    let config = store.loadConfig()
+    runScratchTriageCLI(subArgs: subArgs, config: config, repoStore: repoStore, scratchAuditor: scratchAuditor)
 
 case "resolve":
     guard args.count >= 2 else {
