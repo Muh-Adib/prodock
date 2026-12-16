@@ -94,9 +94,9 @@ Istilah domain mengacu penuh pada [GLOSSARY.md](./GLOSSARY.md). Keputusan arsite
 - Dokumentasi sistem visual (`DESIGN.md`) dan pemeriksaan akhir `/impeccable`.
 
 ### Release Criteria
-- [ ] Unit test membuktikan pembuatan **Checkpoint** pada ref Git tersembunyi meninggalkan `git status` dan riwayat cabang utama 100% tidak berubah.
-- [ ] State-machine test lulus untuk ketiga jalur Sleep Guard (stay-connected, reconnect-before-wake, reconnect-after-wake) dan memastikan aplikasi GUI tidak pernah menerima `SIGSTOP`.
-- [ ] Seluruh 5 modul Main Workspace Window dan Menu Bar Popover terverifikasi pada Light Mode dan Dark Mode tanpa clipping, tanpa kontrol palsu non-native, dan seluruh aksi utama berfungsi nyata.
+- [x] Unit test membuktikan pembuatan **Checkpoint** pada ref Git tersembunyi meninggalkan `git status` dan riwayat cabang utama 100% tidak berubah.
+- [x] State-machine test lulus untuk ketiga jalur Sleep Guard (stay-connected, reconnect-before-wake, reconnect-after-wake) dan memastikan aplikasi GUI tidak pernah menerima `SIGSTOP`.
+- [x] Seluruh 5 modul Main Workspace Window dan Menu Bar Popover terverifikasi pada Light Mode dan Dark Mode tanpa clipping, tanpa kontrol palsu non-native, dan seluruh aksi utama berfungsi nyata.
 
 ---
 

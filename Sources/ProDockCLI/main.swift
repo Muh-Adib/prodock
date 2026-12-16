@@ -3,7 +3,7 @@ import ProDockCore
 
 private func printUsage() {
     let text = """
-    prodock — CLI pengelola Storage Pool, Repo Index, Package Store, Context & Tracer gh (v0.5)
+    prodock — CLI pengelola Storage Pool, Repo Index, Package Store, Context, Sleep Guard & Tracer gh (v0.6)
 
     Pemakaian:
       prodock status
@@ -36,6 +36,8 @@ private func printUsage() {
       prodock context sessions scan
       prodock context sessions search <query> [--project NAME]
       prodock context sessions archive --older-than <days> --to <pool> [--apply]
+      prodock checkpoint create <project> | list <project>
+      prodock sleep-guard status
       prodock logs [--tail N] [--level debug|info|warn|error] [--pool NAME]
       prodock help
     """
@@ -166,6 +168,14 @@ let contextManager = ProjectContextManager(logger: logger)
 let sessionIndexer = AgentSessionIndexer(logger: logger)
 let resumeManager = ResumePointManager(contextManager: contextManager, sessionIndexer: sessionIndexer, logger: logger)
 let scratchAuditor = AgentScratchAuditor(logger: logger)
+let checkpointManager = CheckpointManager(logger: logger)
+let sleepGuardManager = SleepGuardManager(
+    storageManager: manager,
+    checkpointManager: checkpointManager,
+    resumeManager: resumeManager,
+    processInspector: manager.processInspector,
+    logger: logger
+)
 
 switch cmd {
 case "help", "-h", "--help":
@@ -446,6 +456,51 @@ case "triage":
     let subArgs = Array(args.dropFirst())
     let config = store.loadConfig()
     runScratchTriageCLI(subArgs: subArgs, config: config, repoStore: repoStore, scratchAuditor: scratchAuditor)
+
+case "checkpoint":
+    let sub = args.count >= 2 ? args[1] : "list"
+    guard args.count >= 3 else {
+        fputs("Pemakaian: prodock checkpoint <create|list> <project>\n", stderr)
+        exit(2)
+    }
+    let idx = repoStore.load()
+    guard let proj = findProject(query: args[2], in: idx.projects) else {
+        fputs("Project '\(args[2])' tidak ditemukan di Repo Index.\n", stderr)
+        exit(1)
+    }
+    switch sub {
+    case "create":
+        if let rec = checkpointManager.createHiddenCheckpoint(project: proj, reason: "manual-cli", evenIfClean: true) {
+            print("Checkpoint tersembunyi dibuat: \(rec.refName) (commit \(String(rec.commitSHA.prefix(8))), \(rec.dirtyFileCount) dirty)")
+        } else {
+            fputs("Gagal membuat Checkpoint untuk '\(proj.name)'.\n", stderr)
+            exit(1)
+        }
+    case "list":
+        let list = checkpointManager.listCheckpoints(project: proj)
+        if list.isEmpty {
+            print("(Belum ada Checkpoint ProDock di \(proj.name))")
+        } else {
+            let fmt = ISO8601DateFormatter()
+            print("Checkpoint Tersembunyi \(proj.name) (\(list.count)):")
+            for c in list {
+                print("  - \(c.refName) | \(String(c.commitSHA.prefix(8))) | \(fmt.string(from: c.createdAt)) | \(c.reason)")
+            }
+        }
+    default:
+        printUsage()
+        exit(2)
+    }
+
+case "sleep-guard":
+    let states = sleepGuardManager.currentStates()
+    if states.isEmpty {
+        print("Sleep Guard aktif dan siap melindungi semua Storage Pool eksternal sebelum Mac tidur.")
+    } else {
+        for st in states.values.sorted(by: { $0.poolName < $1.poolName }) {
+            print("  - \(st.poolName): [\(st.phase.badgeText)] \(st.detailMessage)")
+        }
+    }
 
 case "resolve":
     guard args.count >= 2 else {

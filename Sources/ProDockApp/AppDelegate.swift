@@ -275,16 +275,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.handleDiskArbitrationEvent() }
         }
         nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleDiskArbitrationEvent() }
+            Task { @MainActor in
+                self?.viewModel.notePoolUnmountedDuringSleep()
+                self?.handleDiskArbitrationEvent()
+            }
         }
         nc.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.handleDiskArbitrationEvent() }
         }
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.viewModel.flushBeforeSleep() }
+            Task { @MainActor in self?.viewModel.handleWillSleep() }
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleDiskArbitrationEvent() }
+            Task { @MainActor in
+                self?.viewModel.handleDidWake { title, body in
+                    self?.postNotification(title: title, body: body)
+                }
+                self?.handleDiskArbitrationEvent()
+            }
         }
     }
 

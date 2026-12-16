@@ -8,6 +8,23 @@ public struct RawLsofMatch: Equatable, Sendable {
     public let inferredProject: String?
 }
 
+public protocol SignalSending: Sendable {
+    @discardableResult
+    func send(signal: Int32, to pid: Int32) -> Bool
+}
+
+public struct SystemSignalSender: SignalSending {
+    public init() {}
+
+    @discardableResult
+    public func send(signal: Int32, to pid: Int32) -> Bool {
+        guard pid > 1, pid != getpid() else { return false }
+        // Hanya izinkan sinyal kendali aman (SIGSTOP, SIGCONT, SIGTERM); sinyal mematikan paksa dilarang.
+        guard signal == SIGSTOP || signal == SIGCONT || signal == SIGTERM else { return false }
+        return Darwin.kill(pid, signal) == 0
+    }
+}
+
 public final class ProcessInspector: @unchecked Sendable {
     private let shell: ShellRunning
 
@@ -113,16 +130,88 @@ public final class ProcessInspector: @unchecked Sendable {
         return (mountActive, writers.sorted { $0.name < $1.name })
     }
 
-    /// Mengirim SIGTERM saja (tanpa SIGKILL) ke PID yang diizinkan.
-    public func gracefulTerminate(pids: [Int32]) -> [Int32] {
+    /// Mengirim SIGTERM saja (tanpa sinyal paksa) ke PID yang diizinkan.
+    public func gracefulTerminate(pids: [Int32], signalSender: SignalSending = SystemSignalSender()) -> [Int32] {
         var signaled: [Int32] = []
         let selfPID = getpid()
         for pid in pids where pid > 1 && pid != selfPID {
-            if kill(pid, SIGTERM) == 0 {
+            if signalSender.send(signal: SIGTERM, to: pid) {
                 signaled.append(pid)
             }
         }
         return signaled
+    }
+
+    public func suspendCLIProcesses(
+        holders: [ActiveHolder],
+        signalSender: SignalSending = SystemSignalSender()
+    ) -> (suspended: [Int32], skippedGUI: [Int32]) {
+        let selfPID = getpid()
+        var suspended: [Int32] = []
+        var skippedGUI: [Int32] = []
+
+        for h in holders {
+            if Self.isSuspendableCLIProcess(pid: h.pid, command: h.command, fullCommand: h.fullCommand, selfPID: selfPID) {
+                if signalSender.send(signal: SIGSTOP, to: h.pid) {
+                    suspended.append(h.pid)
+                }
+            } else if h.pid > 1 && h.pid != selfPID {
+                skippedGUI.append(h.pid)
+            }
+        }
+        return (suspended, skippedGUI)
+    }
+
+    public func resumeProcesses(
+        pids: [Int32],
+        signalSender: SignalSending = SystemSignalSender()
+    ) -> [Int32] {
+        var resumed: [Int32] = []
+        let selfPID = getpid()
+        for pid in pids where pid > 1 && pid != selfPID {
+            if signalSender.send(signal: SIGCONT, to: pid) {
+                resumed.append(pid)
+            }
+        }
+        return resumed
+    }
+
+    public static func isSuspendableCLIProcess(
+        pid: Int32,
+        command: String,
+        fullCommand: String,
+        selfPID: Int32
+    ) -> Bool {
+        if !isSafeToTerminate(pid: pid, command: command, fullCommand: fullCommand, selfPID: selfPID) {
+            return false
+        }
+        let lowerCmd = command.lowercased()
+        let lowerFull = fullCommand.lowercased()
+
+        // Aplikasi GUI, IDE, browser, dan helper .app TIDAK boleh pernah menerima SIGSTOP.
+        if lowerFull.contains(".app/contents/macos/") || lowerFull.contains(".app/contents/frameworks/") {
+            return false
+        }
+        let guiMarkers = [
+            "xcode", "vscode", "visual studio code", "cursor", "zed", "antigravity",
+            "electron", "safari", "chrome", "firefox", "arc", "iterm", "terminal",
+            "ghostty", "warp", "alacritty", "kitty", "finder", "preview", "textedit"
+        ]
+        if guiMarkers.contains(where: { lowerCmd == $0 || lowerCmd.hasPrefix($0 + " ") || lowerFull.contains("/\($0).app/") }) {
+            return false
+        }
+
+        let cliBinaries: Set<String> = [
+            "claude", "codex", "opencode", "troupe", "magpie", "termul",
+            "node", "bun", "deno", "npm", "pnpm", "yarn", "npx", "bunx",
+            "python", "python3", "uvicorn", "uv", "pytest",
+            "vite", "next", "tsc", "esbuild", "webpack", "wrangler",
+            "cargo", "rustc", "swift", "swiftc", "swift-build", "go", "ruby", "rsync"
+        ]
+        if cliBinaries.contains(lowerCmd) {
+            return true
+        }
+        return cliBinaries.contains(where: { lowerFull.contains("/\($0) ") || lowerFull.hasSuffix("/\($0)") })
     }
 
     public static func isProcessAlive(pid: Int32) -> Bool {

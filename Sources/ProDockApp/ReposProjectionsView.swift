@@ -105,35 +105,41 @@ struct ReposProjectionsView: View {
 
     private var filterStrip: some View {
         HStack(spacing: 8) {
-            ForEach(RepoFilterMode.allCases) { mode in
-                let isSelected = viewModel.repoFilter == mode
-                let count = countForFilter(mode)
-                Button {
-                    viewModel.repoFilter = mode
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(mode.title)
-                        Text("\(count)")
-                            .monospacedDigit()
-                            .opacity(0.75)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(RepoFilterMode.allCases) { mode in
+                        let isSelected = viewModel.repoFilter == mode
+                        let count = countForFilter(mode)
+                        Button {
+                            viewModel.repoFilter = mode
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(mode.title)
+                                Text("\(count)")
+                                    .monospacedDigit()
+                                    .opacity(0.75)
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(isSelected ? ModuleAccent.reposProjections.color.opacity(0.18) : Color(nsColor: .controlBackgroundColor))
+                            )
+                            .foregroundStyle(isSelected ? ModuleAccent.reposProjections.color : .primary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(isSelected ? ModuleAccent.reposProjections.color.opacity(0.18) : Color(nsColor: .controlBackgroundColor))
-                    )
-                    .foregroundStyle(isSelected ? ModuleAccent.reposProjections.color : .primary)
                 }
-                .buttonStyle(.plain)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            TextField("Cari Project, branch, atau slug...", text: $viewModel.repoSearchText)
+            TextField("Cari project...", text: $viewModel.repoSearchText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 210)
+                .frame(width: 150)
         }
     }
 

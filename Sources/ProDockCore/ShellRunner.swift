@@ -16,6 +16,13 @@ public struct ShellResult: Equatable, Sendable {
 
 public protocol ShellRunning: Sendable {
     func run(executable: String, arguments: [String], timeout: TimeInterval) -> ShellResult
+    func run(executable: String, arguments: [String], timeout: TimeInterval, environment: [String: String]?) -> ShellResult
+}
+
+public extension ShellRunning {
+    func run(executable: String, arguments: [String], timeout: TimeInterval, environment: [String: String]?) -> ShellResult {
+        run(executable: executable, arguments: arguments, timeout: timeout)
+    }
 }
 
 public final class ShellRunner: ShellRunning, @unchecked Sendable {
@@ -24,9 +31,25 @@ public final class ShellRunner: ShellRunning, @unchecked Sendable {
     public init() {}
 
     public func run(executable: String, arguments: [String], timeout: TimeInterval = 30.0) -> ShellResult {
+        run(executable: executable, arguments: arguments, timeout: timeout, environment: nil)
+    }
+
+    public func run(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 30.0,
+        environment: [String: String]?
+    ) -> ShellResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment {
+            var merged = ProcessInfo.processInfo.environment
+            for (k, v) in environment {
+                merged[k] = v
+            }
+            process.environment = merged
+        }
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

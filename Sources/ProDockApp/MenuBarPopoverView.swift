@@ -17,6 +17,29 @@ struct MenuBarPopoverView: View {
                 feedbackBanner(banner)
             }
 
+            if let pendingSleep = viewModel.sleepGuardStates.values.first(where: \.needsUserAction) {
+                HStack(spacing: 8) {
+                    Image(systemName: "moon.zzz.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(pendingSleep.phase.badgeText)
+                            .font(.caption.weight(.bold))
+                        Text(pendingSleep.poolName)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Pulihkan") {
+                        viewModel.completeSleepRecovery(poolID: pendingSleep.poolID, terminateStaleHolders: !pendingSleep.stalePIDs.isEmpty)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12))
+            }
+
             ScrollView {
                 VStack(spacing: 12) {
                     summaryTilesRow

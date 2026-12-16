@@ -231,6 +231,11 @@ public final class AppViewModel: ObservableObject {
     @Published public var inspectedScratchDetail: ScratchDetailInspection?
     @Published public var lastScratchTrashOutcome: ScratchTrashOutcome?
 
+    // Milestone 5: Sleep Guard & Checkpoints State
+    @Published public var sleepGuardStates: [UUID: SleepGuardPoolState] = [:]
+    private var sleepSessionActive = false
+    private var detachedPoolIDsDuringSleep = Set<UUID>()
+
     // Debug Log Filter State
     @Published public var logFilterLevel: LogLevel? = nil
     @Published public var logFilterCategory: LogCategory? = nil
@@ -253,6 +258,8 @@ public final class AppViewModel: ObservableObject {
     public let sessionIndexer: AgentSessionIndexer
     public let resumeManager: ResumePointManager
     public let scratchAuditor: AgentScratchAuditor
+    public let checkpointManager: CheckpointManager
+    public let sleepGuardManager: SleepGuardManager
 
     public var onOpenMainWindow: ((SidebarSection) -> Void)?
     public var onQuit: (() -> Void)?
@@ -265,7 +272,7 @@ public final class AppViewModel: ObservableObject {
 
     public static let appLaunchAgentLabel = "com.prodock.app"
 
-    public init() {
+    public init(startTimers: Bool = true) {
         let logger = DebugLogger()
         let store = StoragePoolStore(logger: logger)
         let diskInspector = DiskInspector()
@@ -283,6 +290,14 @@ public final class AppViewModel: ObservableObject {
         let sessionIndexer = AgentSessionIndexer(logger: logger)
         let resumeManager = ResumePointManager(contextManager: contextManager, sessionIndexer: sessionIndexer, logger: logger)
         let scratchAuditor = AgentScratchAuditor(logger: logger)
+        let checkpointManager = CheckpointManager(logger: logger)
+        let sleepGuardManager = SleepGuardManager(
+            storageManager: manager,
+            checkpointManager: checkpointManager,
+            resumeManager: resumeManager,
+            processInspector: manager.processInspector,
+            logger: logger
+        )
 
         self.logger = logger
         self.store = store
@@ -301,6 +316,8 @@ public final class AppViewModel: ObservableObject {
         self.sessionIndexer = sessionIndexer
         self.resumeManager = resumeManager
         self.scratchAuditor = scratchAuditor
+        self.checkpointManager = checkpointManager
+        self.sleepGuardManager = sleepGuardManager
 
         let loadedConfig = store.loadConfig()
         self.config = loadedConfig
@@ -310,6 +327,7 @@ public final class AppViewModel: ObservableObject {
         self.selectedProjectID = loadedIndex.projects.first?.id
         self.cacheSnapshot = cacheStore.load()
         self.sessionIndex = sessionIndexer.loadIndex()
+        self.sleepGuardStates = sleepGuardManager.currentStates()
         self.claudeHookInstalled = resumeManager.isClaudeStopHookInstalled()
         self.archiveDestinationPoolID = loadedConfig.storagePools.first(where: { $0.enabled && $0.kind != .internalPool })?.id
         self.loginLaunchEnabled = FileManager.default.fileExists(atPath: Self.appLaunchAgentURL.path)
@@ -320,13 +338,21 @@ public final class AppViewModel: ObservableObject {
             }
         }
 
-        if !self.preflight.isAllReady {
-            self.showOnboardingSheet = true
+        if startTimers {
+            if !self.preflight.isAllReady {
+                self.showOnboardingSheet = true
+            }
+            startTimer(interval: 20.0)
+            refreshNow(triggerRepoScan: true)
+            refreshDebugLogs()
+        } else {
+            self.snapshots = loadedConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            self.contextAudits = loadedIndex.projects.prefix(12).map { contextManager.auditProject(project: $0) }
+            if let first = loadedIndex.projects.first {
+                self.activeHandoff = resumeManager.buildHandoffBundle(project: first, sessionIndex: self.sessionIndex)
+            }
+            self.debugLogs = logger.query(limit: 40)
         }
-
-        startTimer(interval: 20.0)
-        refreshNow(triggerRepoScan: true)
-        refreshDebugLogs()
     }
 
     public static var appLaunchAgentURL: URL {
@@ -748,7 +774,7 @@ public final class AppViewModel: ObservableObject {
 
             let enabled = loaded.storagePools.filter(\.enabled)
             let immutableEligibleIDs = eligibleAutoMountIDs
-            self.ioQueue.submit(name: "Sinkronisasi Event Disk") { [manager, repoIndexer] in
+            self.ioQueue.submit(name: "Sinkronisasi Event Disk") { [manager, repoIndexer, sleepGuardManager] in
                 var updatedSnapshots: [StoragePoolSnapshot] = []
                 for pool in enabled {
                     var snap = manager.inspect(pool: pool)
@@ -773,14 +799,16 @@ public final class AppViewModel: ObservableObject {
                             }
                         }
                     }
+                    _ = sleepGuardManager.handlePoolReconnectedAfterWake(pool: pool, snapshot: snap)
                     updatedSnapshots.append(snap)
                 }
                 let updatedIndex = repoIndexer.scanAll(config: loaded, poolSnapshots: updatedSnapshots)
-                return (updatedSnapshots, updatedIndex)
-            } completion: { [weak self] pair in
+                return (updatedSnapshots, updatedIndex, sleepGuardManager.currentStates())
+            } completion: { [weak self] triple in
                 DispatchQueue.main.async {
-                    self?.snapshots = pair.0
-                    self?.repoIndex = pair.1
+                    self?.snapshots = triple.0
+                    self?.repoIndex = triple.1
+                    self?.sleepGuardStates = triple.2
                     self?.refreshDebugLogs()
                 }
             }
@@ -789,9 +817,72 @@ public final class AppViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
-    public func flushBeforeSleep() {
-        DispatchQueue.global(qos: .userInitiated).async { [manager] in
-            manager.flushAllBuffers()
+    public func handleWillSleep() {
+        sleepSessionActive = true
+        detachedPoolIDsDuringSleep.removeAll()
+        let currentPools = config.storagePools
+        let currentProjects = repoIndex.projects
+        let currentSnaps = snapshots
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            _ = self.sleepGuardManager.prepareForSleep(
+                pools: currentPools,
+                projects: currentProjects,
+                snapshots: currentSnaps
+            )
+            let nextStates = self.sleepGuardManager.currentStates()
+            DispatchQueue.main.async {
+                self.sleepGuardStates = nextStates
+                self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func notePoolUnmountedDuringSleep() {
+        guard sleepSessionActive else { return }
+        for (poolID, state) in sleepGuardStates where state.phase == .suspendedDuringSleep {
+            detachedPoolIDsDuringSleep.insert(poolID)
+        }
+    }
+
+    public func handleDidWake(notifyHandler: @escaping (String, String) -> Void) {
+        sleepSessionActive = false
+        let detached = detachedPoolIDsDuringSleep
+        detachedPoolIDsDuringSleep.removeAll()
+        let enabled = config.storagePools.filter(\.enabled)
+
+        ioQueue.submit(name: "Sleep Guard Pemulihan Bangun") { [manager, sleepGuardManager] in
+            let currentSnaps = enabled.map { manager.inspect(pool: $0) }
+            let updates = sleepGuardManager.handleWake(snapshots: currentSnaps, detachObservedDuringSleep: detached)
+            let updatedSnaps = enabled.map { manager.inspect(pool: $0) }
+            return (updatedSnaps, sleepGuardManager.currentStates(), updates)
+        } completion: { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.snapshots = result.0
+                self.sleepGuardStates = result.1
+                for upd in result.2 where upd.needsUserAction {
+                    notifyHandler("Sleep Guard: \(upd.poolName)", upd.detailMessage)
+                }
+                self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func completeSleepRecovery(poolID: UUID, terminateStaleHolders: Bool) {
+        ioQueue.submit(name: "Selesaikan Pemulihan Sleep Guard") { [sleepGuardManager] in
+            let outcome = sleepGuardManager.completeOneClickRecovery(
+                poolID: poolID,
+                terminateStaleHolders: terminateStaleHolders
+            )
+            return (outcome, sleepGuardManager.currentStates())
+        } completion: { [weak self] pair in
+            DispatchQueue.main.async {
+                self?.sleepGuardStates = pair.1
+                self?.banner = BannerFeedback(isError: !pair.0.success, message: pair.0.message)
+                self?.refreshNow(triggerRepoScan: false)
+                self?.refreshDebugLogs()
+            }
         }
     }
 

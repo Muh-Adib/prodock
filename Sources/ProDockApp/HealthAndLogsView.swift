@@ -30,7 +30,7 @@ struct HealthAndLogsView: View {
                 .buttonStyle(SecondaryCapsuleButtonStyle())
             }
 
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 preflightBox
                 ioBudgetBox
             }
@@ -87,7 +87,7 @@ struct HealthAndLogsView: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
     }
@@ -120,7 +120,7 @@ struct HealthAndLogsView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
     }
@@ -175,7 +175,7 @@ struct HealthAndLogsView: View {
                     Text(lvl.label).tag(Optional(lvl))
                 }
             }
-            .frame(width: 130)
+            .frame(width: 155)
 
             Picker("Kategori", selection: Binding(
                 get: { viewModel.logFilterCategory },
@@ -189,7 +189,7 @@ struct HealthAndLogsView: View {
                     Text(cat.displayName).tag(Optional(cat))
                 }
             }
-            .frame(width: 150)
+            .frame(width: 175)
 
             TextField("Cari action, pool, pesan...", text: Binding(
                 get: { viewModel.logSearchText },
@@ -251,6 +251,7 @@ struct HealthAndLogsView: View {
             .padding(.vertical, 2)
         }
         .listStyle(.inset(alternatesRowBackgrounds: true))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .cornerRadius(10)
     }
 

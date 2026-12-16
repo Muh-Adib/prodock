@@ -17,6 +17,35 @@ struct DrivesGuardView: View {
                     inlineBanner(banner)
                 }
 
+                let pendingSleepRecoveries = viewModel.sleepGuardStates.values.filter(\.needsUserAction)
+                ForEach(pendingSleepRecoveries) { sgState in
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: "moon.zzz.fill")
+                            .font(.title2)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("Sleep Guard — \(sgState.poolName)")
+                                    .font(.headline)
+                                StatusPill(text: sgState.phase.badgeText, color: .orange)
+                            }
+                            Text(sgState.detailMessage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            viewModel.completeSleepRecovery(poolID: sgState.poolID, terminateStaleHolders: !sgState.stalePIDs.isEmpty)
+                        } label: {
+                            Label("Pulihkan 1-Klik", systemImage: "arrow.uturn.backward.circle.fill")
+                        }
+                        .buttonStyle(CapsuleActionButtonStyle(tint: .orange))
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: ConcentricRadius.outer).fill(Color.orange.opacity(0.10)))
+                    .overlay(RoundedRectangle(cornerRadius: ConcentricRadius.outer).stroke(Color.orange.opacity(0.32), lineWidth: 1))
+                }
+
                 topSummaryTiles
 
                 VStack(alignment: .leading, spacing: 12) {

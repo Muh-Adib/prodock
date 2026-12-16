@@ -42,6 +42,32 @@ struct MainWorkspaceView: View {
         .sheet(isPresented: $viewModel.showOnboardingSheet) {
             OnboardingSheetView(viewModel: viewModel)
         }
+        .background(keyboardShortcutsLayer)
+    }
+
+    private var keyboardShortcutsLayer: some View {
+        ZStack {
+            ForEach(Array(SidebarSection.allCases.enumerated()), id: \.element.id) { index, section in
+                Button("") {
+                    viewModel.selectedSection = section
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .hidden()
+            }
+            Button("") {
+                viewModel.refreshNow(triggerRepoScan: viewModel.selectedSection == .reposProjections)
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .hidden()
+
+            Button("") {
+                viewModel.showSettingsSheet = true
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .hidden()
+        }
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
     }
 
     private var sidebarView: some View {
@@ -58,7 +84,7 @@ struct MainWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("ProDock")
                         .font(.subheadline.weight(.bold))
-                    Text("v0.5")
+                    Text("v0.6")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
