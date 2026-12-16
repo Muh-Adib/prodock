@@ -48,6 +48,10 @@ struct DrivesGuardView: View {
 
                 topSummaryTiles
 
+                if let drill = viewModel.lastSleepDrillReport {
+                    sleepDrillBanner(drill)
+                }
+
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Daftar Storage Pools")
                         .font(.headline)
@@ -60,6 +64,9 @@ struct DrivesGuardView: View {
             .padding(24)
         }
         .background(AtmosphericBackground(accent: ModuleAccent.drivesGuard.color))
+        .sheet(isPresented: $viewModel.showInternalOffloadSheet) {
+            InternalOffloadSheetView(viewModel: viewModel)
+        }
     }
 
     private var headerStage: some View {
@@ -75,6 +82,13 @@ struct DrivesGuardView: View {
 
             let anyExternalMounted = viewModel.externalSnapshots.contains { $0.targetMounted || $0.hostConnected }
             if anyExternalMounted {
+                Button {
+                    viewModel.runSleepGuardDrill()
+                } label: {
+                    Label("Uji Sleep Guard", systemImage: "moon.zzz")
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+
                 Button {
                     viewModel.safeEjectAllExternal()
                 } label: {
@@ -167,6 +181,38 @@ struct DrivesGuardView: View {
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(banner.isError ? Color.red.opacity(0.12) : ModuleAccent.healthLogs.color.opacity(0.12))
+        )
+    }
+
+    private func sleepDrillBanner(_ drill: SleepGuardDrillReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: drill.withinBudget ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(drill.withinBudget ? ModuleAccent.healthLogs.color : .orange)
+                Text(drill.summaryMessage)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    viewModel.lastSleepDrillReport = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+            }
+            ForEach(drill.pools) { p in
+                Text("• \(p.poolName): \(p.notes)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: ConcentricRadius.outer)
+                .fill((drill.withinBudget ? ModuleAccent.healthLogs.color : Color.orange).opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ConcentricRadius.outer)
+                .stroke((drill.withinBudget ? ModuleAccent.healthLogs.color : Color.orange).opacity(0.28), lineWidth: 1)
         )
     }
 }
@@ -317,6 +363,12 @@ struct WorkspacePoolRow: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
             }
 
+            if snapshot.pool.kind == .internalPool,
+               let relief = viewModel.internalReliefReport,
+               (relief.isLowSpace || !relief.internalRepoCandidates.isEmpty) {
+                internalReliefSection(relief)
+            }
+
             Divider()
 
                 HStack(spacing: 10) {
@@ -331,10 +383,14 @@ struct WorkspacePoolRow: View {
                     } label: {
                         Label("Buka Workspace Root", systemImage: "folder")
                     }
-                    .buttonStyle(CapsuleActionButtonStyle(tint: ModuleAccent.drivesGuard.color))
+                    .buttonStyle(SecondaryCapsuleButtonStyle())
 
                     IconActionButton(systemImage: "stethoscope", tooltip: "Verifikasi Internal Storage Pool") {
                         viewModel.runHealthCheck(pool: snapshot.pool)
+                    }
+
+                    IconActionButton(systemImage: "arrow.clockwise", tooltip: "Analisis Ulang Ruang Disk Internal") {
+                        viewModel.refreshInternalDiskAdvisor()
                     }
                 } else {
                     if snapshot.targetMounted {
@@ -420,6 +476,76 @@ struct WorkspacePoolRow: View {
         )
     }
 
+    private func internalReliefSection(_ relief: InternalDiskReliefReport) -> some View {
+        let tintColor: Color = relief.isLowSpace ? .orange : ModuleAccent.drivesGuard.color
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: relief.isLowSpace ? "externaldrive.badge.exclamationmark" : "arrow.right.doc.on.clipboard")
+                    .foregroundStyle(tintColor)
+                Text("Solusi Ruang Disk Internal")
+                    .font(.caption.weight(.semibold))
+                StatusPill(
+                    text: "\(relief.internalRepoCandidates.count) REPO INTERNAL (\(DiskSpaceInfo.formatBytes(relief.totalOffloadableRepoBytes)))",
+                    color: tintColor
+                )
+                Spacer()
+                if relief.recommendedTargetPoolName != nil {
+                    Text("Estimasi bebas: \(DiskSpaceInfo.formatBytes(relief.internalFreeBytes)) -> \(DiskSpaceInfo.formatBytes(relief.projectedFreeBytesAfterRepoOffload))")
+                        .font(.system(.caption2, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(ModuleAccent.healthLogs.color)
+                }
+            }
+
+            HStack(spacing: 10) {
+                reliefPillMetric(label: "Repo Internal", bytes: relief.totalOffloadableRepoBytes)
+                reliefPillMetric(label: "Build Cache", bytes: relief.internalArtifactBytes)
+                reliefPillMetric(label: "Pkg Store", bytes: relief.internalPackageStoreBytes)
+                reliefPillMetric(label: "Agent Sessions", bytes: relief.internalAgentSessionBytes)
+            }
+
+            HStack(spacing: 8) {
+                if !relief.internalRepoCandidates.isEmpty {
+                    Button {
+                        viewModel.openInternalOffloadSheet()
+                    } label: {
+                        Label("Pindahkan Repo Internal ke SSD...", systemImage: "arrow.up.right.square.fill")
+                    }
+                    .buttonStyle(CapsuleActionButtonStyle(tint: relief.isLowSpace ? .orange : ModuleAccent.drivesGuard.color))
+                }
+
+                Button("Bersihkan Cache...") {
+                    viewModel.selectedSection = .cacheArtifacts
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+
+                Button("Arsip Sesi...") {
+                    viewModel.selectedSection = .contextRoadmap
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: ConcentricRadius.inner).fill(tintColor.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: ConcentricRadius.inner).stroke(tintColor.opacity(0.24), lineWidth: 1))
+    }
+
+    private func reliefPillMetric(label: String, bytes: Int64) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(DiskSpaceInfo.formatBytes(bytes))
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor).opacity(0.75)))
+    }
+
     private func spaceBlock(title: String, space: DiskSpaceInfo, minPct: Int) -> some View {
         let ratio = space.totalBytes > 0 ? Double(space.usedBytes) / Double(space.totalBytes) : 0
         let low = space.freePercent < Double(minPct)
@@ -437,5 +563,163 @@ struct WorkspacePoolRow: View {
                 .tint(low ? .red : ModuleAccent.drivesGuard.color)
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+@MainActor
+final class InternalOffloadFormState: ObservableObject {
+    @Published var targetPoolID: UUID?
+
+    init(initialPoolID: UUID?) {
+        self.targetPoolID = initialPoolID
+    }
+}
+
+struct InternalOffloadSheetView: View {
+    @ObservedObject var viewModel: AppViewModel
+    @ObservedObject var form: InternalOffloadFormState
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        let initial = viewModel.internalReliefReport?.recommendedTargetPoolID
+            ?? viewModel.externalSnapshots.first(where: \.targetMounted)?.pool.id
+        self.form = InternalOffloadFormState(initialPoolID: initial)
+    }
+
+    var body: some View {
+        let report = viewModel.internalReliefReport
+        let candidates = report?.internalRepoCandidates ?? []
+        let targetPools = viewModel.externalSnapshots.filter(\.targetMounted)
+        let selectedBytes = candidates
+            .filter { viewModel.selectedOffloadProjectIDs.contains($0.id) }
+            .reduce(Int64(0)) { $0 + $1.totalBytes }
+        let projectedFree = (report?.internalFreeBytes ?? 0) + selectedBytes
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.badge.plus")
+                    .font(.title2)
+                    .foregroundStyle(ModuleAccent.drivesGuard.color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pindahkan Repo Internal ke SSD Eksternal")
+                        .font(.headline)
+                    Text("ProDock memakai rsync + verifikasi git HEAD + atomic swap, lalu menjaga symlink di Workspace Root.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if candidates.isEmpty {
+                Text("Tidak ada repo yang berada di disk internal.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                List(candidates) { cand in
+                    HStack(alignment: .center, spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.selectedOffloadProjectIDs.contains(cand.id) },
+                            set: { on in
+                                if on && cand.isReadyToOffload {
+                                    viewModel.selectedOffloadProjectIDs.insert(cand.id)
+                                } else {
+                                    viewModel.selectedOffloadProjectIDs.remove(cand.id)
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .disabled(!cand.isReadyToOffload)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(cand.project.name)
+                                    .font(.caption.weight(.semibold))
+                                Text(cand.project.branch)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                if let block = cand.blockReason {
+                                    StatusPill(text: "TERBLOKIR", color: .orange)
+                                        .help(block)
+                                }
+                            }
+                            Text(cand.blockReason ?? cand.recommendedAction)
+                                .font(.caption2)
+                                .foregroundStyle(cand.blockReason != nil ? .orange : .secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(DiskSpaceInfo.formatBytes(cand.totalBytes))
+                                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                .monospacedDigit()
+                            if cand.buildArtifactBytes > 0 {
+                                Text("Artifact \(DiskSpaceInfo.formatBytes(cand.buildArtifactBytes))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(height: 220)
+                .cornerRadius(ConcentricRadius.inner)
+            }
+
+            if targetPools.isEmpty {
+                Text("Belum ada SSD eksternal yang ter-mount sebagai tujuan.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Picker("Storage Pool Tujuan:", selection: Binding(
+                    get: { form.targetPoolID ?? targetPools.first?.pool.id ?? UUID() },
+                    set: { form.targetPoolID = $0 }
+                )) {
+                    ForEach(targetPools) { snap in
+                        let freeStr = snap.targetSpace.map { " — bebas \(DiskSpaceInfo.formatBytes($0.freeBytes))" } ?? ""
+                        Text("\(snap.pool.name) (\(snap.pool.mountPoint))\(freeStr)").tag(snap.pool.id)
+                    }
+                }
+            }
+
+            Toggle("Lewati build cache (.next, dist, .turbo, target) saat menyalin (lebih cepat & hemat ruang)", isOn: $viewModel.offloadExcludeBuildArtifacts)
+                .font(.caption)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Terpilih: \(viewModel.selectedOffloadProjectIDs.count) repo (\(DiskSpaceInfo.formatBytes(selectedBytes)))")
+                        .font(.caption.weight(.semibold))
+                    if let report {
+                        Text("Ruang bebas internal: \(DiskSpaceInfo.formatBytes(report.internalFreeBytes)) -> ~\(DiskSpaceInfo.formatBytes(projectedFree))")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(ModuleAccent.healthLogs.color)
+                    }
+                }
+                Spacer()
+                Button("Batal") {
+                    viewModel.showInternalOffloadSheet = false
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+
+                Button {
+                    let chosenID = form.targetPoolID ?? targetPools.first?.pool.id
+                    if let pool = targetPools.first(where: { $0.pool.id == chosenID })?.pool {
+                        viewModel.offloadSelectedInternalRepos(
+                            toPool: pool,
+                            excludeBuildArtifacts: viewModel.offloadExcludeBuildArtifacts
+                        )
+                    }
+                } label: {
+                    if viewModel.isOffloadingRepos {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Pindahkan Aman ke SSD", systemImage: "arrow.up.right.square.fill")
+                    }
+                }
+                .buttonStyle(CapsuleActionButtonStyle(tint: ModuleAccent.drivesGuard.color))
+                .disabled(viewModel.selectedOffloadProjectIDs.isEmpty || targetPools.isEmpty || viewModel.isOffloadingRepos)
+            }
+        }
+        .padding(20)
+        .frame(width: 590)
     }
 }

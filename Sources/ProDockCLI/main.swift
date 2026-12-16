@@ -9,13 +9,15 @@ private func printUsage() {
       prodock status
       prodock preflight
       prodock pools
+      prodock disk internal
       prodock mount <nama-atau-id>
       prodock eject <nama-atau-id> [--image-only]
       prodock repo scan
       prodock repo list [--pool NAME] [--stale] [--conflicts] [--json]
       prodock repo sync [--apply]
       prodock repo trace <project>
-      prodock repo move <project> --to <pool>
+      prodock repo move <project> --to <pool> [--exclude-build-artifacts]
+      prodock repo offload --to <pool> [--project NAME | --all-internal] [--exclude-build-artifacts] [--apply]
       prodock repo scratch [--sort junk|size|age|name] [--filter all|trash|duplicates|adopt|review]
       prodock repo adopt <nama-atau-path> --to <pool> [--init-git] [--remove-original]
       prodock triage [--sort junk|size|age|name] [--filter ...] [--inspect <name>] [--trash-candidates [--apply]]
@@ -37,7 +39,7 @@ private func printUsage() {
       prodock context sessions search <query> [--project NAME]
       prodock context sessions archive --older-than <days> --to <pool> [--apply]
       prodock checkpoint create <project> | list <project>
-      prodock sleep-guard status
+      prodock sleep-guard status | drill
       prodock logs [--tail N] [--level debug|info|warn|error] [--pool NAME]
       prodock help
     """
@@ -176,10 +178,53 @@ let sleepGuardManager = SleepGuardManager(
     processInspector: manager.processInspector,
     logger: logger
 )
+let internalDiskAdvisor = InternalDiskAdvisor(
+    repoIndexer: repoIndexer,
+    processInspector: manager.processInspector,
+    logger: logger
+)
 
 switch cmd {
 case "help", "-h", "--help":
     printUsage()
+
+case "disk":
+    let sub = args.count >= 2 ? args[1] : "internal"
+    guard sub == "internal" else {
+        fputs("Pemakaian: prodock disk internal\n", stderr)
+        exit(2)
+    }
+    let config = store.loadConfig()
+    let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+    let idx = repoStore.load().projects.isEmpty ? repoIndexer.scanAll(config: config, poolSnapshots: snaps) : repoStore.load()
+    let cacheSnap = cacheStore.load()
+    let sessIdx = sessionIndexer.loadIndex()
+    let report = internalDiskAdvisor.analyze(
+        config: config,
+        poolSnapshots: snaps,
+        repoIndex: idx,
+        cacheSnapshot: cacheSnap,
+        sessionIndex: sessIdx
+    )
+    print("ProDock Internal Disk Relief Advisor:")
+    print("  Ruang Bebas Internal : \(DiskSpaceInfo.formatBytes(report.internalFreeBytes)) / \(DiskSpaceInfo.formatBytes(report.internalTotalBytes)) (\(String(format: "%.1f", report.internalFreePercent))%, ambang \(report.minFreeSpacePercent)%)")
+    print("  Repo Internal        : \(report.internalRepoCandidates.count) repo (\(DiskSpaceInfo.formatBytes(report.totalOffloadableRepoBytes)))")
+    print("  Build Cache Internal : \(DiskSpaceInfo.formatBytes(report.internalArtifactBytes))")
+    print("  Package Store Legacy : \(DiskSpaceInfo.formatBytes(report.internalPackageStoreBytes))")
+    print("  Agent Sessions Aktif : \(DiskSpaceInfo.formatBytes(report.internalAgentSessionBytes))")
+    if let targetName = report.recommendedTargetPoolName {
+        print("  Target SSD Saran     : \(targetName) (bebas \(DiskSpaceInfo.formatBytes(report.recommendedTargetFreeBytes)))")
+        print("  Proyeksi Setelah Offload: \(DiskSpaceInfo.formatBytes(report.projectedFreeBytesAfterRepoOffload)) (\(String(format: "%.1f", report.projectedFreePercentAfterRepoOffload))%)")
+    }
+    for cand in report.internalRepoCandidates {
+        let status = cand.blockReason ?? "SIAP PINDAH"
+        print("  - \(cand.project.name) | \(DiskSpaceInfo.formatBytes(cand.totalBytes)) (artifact \(DiskSpaceInfo.formatBytes(cand.buildArtifactBytes))) | \(status)")
+    }
+    if !report.internalRepoCandidates.isEmpty {
+        let targetHint = report.recommendedTargetPoolName ?? "DevSSD"
+        let quotedHint = targetHint.contains(" ") ? "\"\(targetHint)\"" : targetHint
+        print("Preview pindah: prodock repo offload --to \(quotedHint) --all-internal --exclude-build-artifacts")
+    }
 
 case "preflight":
     let report = preflight.runCheck()
@@ -388,10 +433,11 @@ case "repo":
         guard let targetName = subArgs.first,
               let toIdx = subArgs.firstIndex(of: "--to"),
               toIdx + 1 < subArgs.count else {
-            fputs("Pemakaian: prodock repo move <nama-project> --to <nama-pool>\n", stderr)
+            fputs("Pemakaian: prodock repo move <nama-project> --to <nama-pool> [--exclude-build-artifacts]\n", stderr)
             exit(2)
         }
         let poolQuery = subArgs[toIdx + 1]
+        let excludeArtifacts = subArgs.contains("--exclude-build-artifacts")
         let idx = repoStore.load()
         guard let project = findProject(query: targetName, in: idx.projects) else {
             fputs("Project '\(targetName)' tidak ditemukan di Repo Index.\n", stderr)
@@ -401,13 +447,74 @@ case "repo":
             fputs("Storage Pool '\(poolQuery)' tidak ditemukan.\n", stderr)
             exit(1)
         }
-        let outcome = repoIndexer.moveProject(project: project, toPool: targetPool, config: config)
+        let outcome = repoIndexer.moveProject(
+            project: project,
+            toPool: targetPool,
+            config: config,
+            excludeBuildArtifacts: excludeArtifacts
+        )
         print(outcome.message)
         if outcome.success {
             let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
             _ = repoIndexer.scanAll(config: config, poolSnapshots: snaps)
         }
         exit(outcome.success ? 0 : 1)
+
+    case "offload":
+        guard let toIdx = subArgs.firstIndex(of: "--to"),
+              toIdx + 1 < subArgs.count else {
+            fputs("Pemakaian: prodock repo offload --to <nama-pool> [--project NAME | --all-internal] [--exclude-build-artifacts] [--apply]\n", stderr)
+            exit(2)
+        }
+        let poolQuery = subArgs[toIdx + 1]
+        guard let targetPool = findPool(query: poolQuery, in: config.storagePools) else {
+            fputs("Storage Pool '\(poolQuery)' tidak ditemukan.\n", stderr)
+            exit(1)
+        }
+        let apply = subArgs.contains("--apply")
+        let excludeArtifacts = subArgs.contains("--exclude-build-artifacts")
+        let allInternal = subArgs.contains("--all-internal")
+        var projectQuery: String?
+        if let pIdx = subArgs.firstIndex(of: "--project"), pIdx + 1 < subArgs.count {
+            projectQuery = subArgs[pIdx + 1]
+        }
+
+        let idx = repoStore.load()
+        let selected: [IndexedProject]
+        if let projectQuery {
+            guard let matched = findProject(query: projectQuery, in: idx.projects.filter { !$0.isExternal }) else {
+                fputs("Project internal '\(projectQuery)' tidak ditemukan.\n", stderr)
+                exit(1)
+            }
+            selected = [matched]
+        } else if allInternal {
+            selected = idx.projects.filter { !$0.isExternal }
+        } else {
+            fputs("Sebutkan --project <nama> atau --all-internal.\n", stderr)
+            exit(2)
+        }
+
+        let outcome = internalDiskAdvisor.offloadRepos(
+            projects: selected,
+            toPool: targetPool,
+            config: config,
+            excludeBuildArtifacts: excludeArtifacts,
+            dryRun: !apply
+        )
+        print(outcome.summaryMessage)
+        for r in outcome.results {
+            print("  - [\(r.success ? "OK" : "GAGAL")] \(r.projectName): \(r.message)")
+        }
+        if apply && outcome.results.contains(where: \.success) {
+            let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            _ = repoIndexer.scanAll(config: config, poolSnapshots: snaps)
+        }
+        if !apply && !selected.isEmpty {
+            print("Tambahkan '--apply' untuk menjalankan pemindahan aman via atomic swap.")
+        }
+        if apply {
+            exit(outcome.results.allSatisfy(\.success) ? 0 : 1)
+        }
 
     case "scratch":
         runScratchTriageCLI(subArgs: subArgs, config: config, repoStore: repoStore, scratchAuditor: scratchAuditor)
@@ -493,12 +600,31 @@ case "checkpoint":
     }
 
 case "sleep-guard":
-    let states = sleepGuardManager.currentStates()
-    if states.isEmpty {
-        print("Sleep Guard aktif dan siap melindungi semua Storage Pool eksternal sebelum Mac tidur.")
-    } else {
-        for st in states.values.sorted(by: { $0.poolName < $1.poolName }) {
-            print("  - \(st.poolName): [\(st.phase.badgeText)] \(st.detailMessage)")
+    let sub = args.count >= 2 ? args[1] : "status"
+    switch sub {
+    case "drill":
+        let config = store.loadConfig()
+        let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+        let idx = repoStore.load()
+        let report = sleepGuardManager.runReadinessDrill(
+            pools: config.storagePools,
+            projects: idx.projects,
+            snapshots: snaps
+        )
+        print(report.summaryMessage)
+        for p in report.pools {
+            print("  - \(p.poolName) [\(p.mounted ? "TER-MOUNT" : "OFFLINE")]: \(p.notes)")
+        }
+        exit(report.withinBudget ? 0 : 1)
+
+    default:
+        let states = sleepGuardManager.currentStates()
+        if states.isEmpty {
+            print("Sleep Guard aktif dan siap melindungi semua Storage Pool eksternal sebelum Mac tidur.")
+        } else {
+            for st in states.values.sorted(by: { $0.poolName < $1.poolName }) {
+                print("  - \(st.poolName): [\(st.phase.badgeText)] \(st.detailMessage)")
+            }
         }
     }
 

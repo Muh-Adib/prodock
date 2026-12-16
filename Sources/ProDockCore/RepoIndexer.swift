@@ -144,7 +144,7 @@ public final class RepoIndexer: @unchecked Sendable {
         return snapshot
     }
 
-    private func resolvePoolProjectsDirectory(pool: StoragePool) -> String {
+    public func resolvePoolProjectsDirectory(pool: StoragePool) -> String {
         let mountURL = URL(fileURLWithPath: pool.mountPoint, isDirectory: true)
         if !pool.projectsSubpath.isEmpty {
             let subURL = mountURL.appendingPathComponent(pool.projectsSubpath, isDirectory: true)
@@ -697,10 +697,17 @@ public final class RepoIndexer: @unchecked Sendable {
 
     // MARK: - Move Project Across Storage Pools
 
+    private static let buildArtifactExcludes: [String] = [
+        ".next", ".nuxt", "dist", "build", ".turbo", ".cache", "target", ".build"
+    ]
+
     public func moveProject(
         project: IndexedProject,
         toPool targetPool: StoragePool,
-        config: ProDockConfig
+        config: ProDockConfig,
+        excludeBuildArtifacts: Bool = false,
+        requiredSafetyMarginBytes: Int64 = 512 * 1024 * 1024,
+        destinationFreeBytesOverride: Int64? = nil
     ) -> ActionOutcome {
         if project.storagePoolID == targetPool.id {
             return ActionOutcome(success: false, message: "Project '\(project.name)' sudah berada di \(targetPool.name).")
@@ -733,6 +740,29 @@ public final class RepoIndexer: @unchecked Sendable {
             return ActionOutcome(success: false, message: "Direktori tujuan di '\(targetPool.name)' belum siap: \(poolProjectsRoot).")
         }
 
+        let sourceURL = URL(fileURLWithPath: project.physicalPath, isDirectory: true)
+        let totalSourceBytes = ArtifactCleaner.measureDirectoryBytes(at: sourceURL, shell: shell)
+        var skippedArtifactBytes: Int64 = 0
+        if excludeBuildArtifacts {
+            for rel in Self.buildArtifactExcludes {
+                let candidate = sourceURL.appendingPathComponent(rel, isDirectory: true)
+                if fm.fileExists(atPath: candidate.path) {
+                    skippedArtifactBytes += ArtifactCleaner.measureDirectoryBytes(at: candidate, shell: shell)
+                }
+            }
+        }
+        let estimatedCopyBytes = max(0, totalSourceBytes - skippedArtifactBytes)
+
+        let diskInspector = DiskInspector(shell: shell)
+        let resolvedDestFree = destinationFreeBytesOverride ?? diskInspector.fileSystemSpace(at: poolProjectsRoot)?.freeBytes
+        if let destFree = resolvedDestFree,
+           destFree < estimatedCopyBytes + requiredSafetyMarginBytes {
+            return ActionOutcome(
+                success: false,
+                message: "Ruang tujuan di '\(targetPool.name)' tidak cukup: butuh \(DiskSpaceInfo.formatBytes(estimatedCopyBytes)) + margin \(DiskSpaceInfo.formatBytes(requiredSafetyMarginBytes)), tersedia \(DiskSpaceInfo.formatBytes(destFree))."
+            )
+        }
+
         let destBaseURL: URL
         if let grp = project.projectGroupName, !grp.isEmpty {
             destBaseURL = URL(fileURLWithPath: poolProjectsRoot, isDirectory: true).appendingPathComponent(grp, isDirectory: true)
@@ -747,38 +777,70 @@ public final class RepoIndexer: @unchecked Sendable {
             return ActionOutcome(success: false, message: "Di '\(targetPool.name)' sudah ada folder bernama '\(project.name)'.")
         }
 
+        let sourceHeadRes = shell.run(
+            executable: gitExecutable,
+            arguments: ["-C", project.physicalPath, "rev-parse", "--verify", "HEAD"],
+            timeout: 5.0
+        )
+        let expectedHeadSHA = sourceHeadRes.exitCode == 0
+            ? sourceHeadRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+
         let stagingURL = destBaseURL
             .appendingPathComponent(".\(project.name).prodock-move-\(UUID().uuidString.prefix(6))", isDirectory: true)
 
+        var rsyncArgs = ["-aH"]
+        if excludeBuildArtifacts {
+            for rel in Self.buildArtifactExcludes {
+                rsyncArgs.append("--exclude=\(rel)")
+            }
+        }
+        rsyncArgs.append("\(project.physicalPath)/")
+        rsyncArgs.append("\(stagingURL.path)/")
+
         let rsyncRes = shell.run(
             executable: "/usr/bin/rsync",
-            arguments: ["-aH", "\(project.physicalPath)/", "\(stagingURL.path)/"],
+            arguments: rsyncArgs,
             timeout: 300.0
         )
 
         let gitVerify = shell.run(
-            executable: "/usr/bin/git",
+            executable: gitExecutable,
             arguments: ["-C", stagingURL.path, "rev-parse", "--git-dir"],
             timeout: 5.0
         )
+        var headMatched = true
+        if let expectedHeadSHA, !expectedHeadSHA.isEmpty {
+            let destHeadRes = shell.run(
+                executable: gitExecutable,
+                arguments: ["-C", stagingURL.path, "rev-parse", "--verify", "HEAD"],
+                timeout: 5.0
+            )
+            let destHeadSHA = destHeadRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            headMatched = (destHeadRes.exitCode == 0 && destHeadSHA == expectedHeadSHA)
+        }
+
         guard rsyncRes.exitCode == 0,
-              gitVerify.exitCode == 0 else {
+              gitVerify.exitCode == 0,
+              headMatched else {
             try? fm.removeItem(at: stagingURL)
-            let err = rsyncRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errDetail = rsyncRes.exitCode != 0
+                ? rsyncRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                : (headMatched ? "verifikasi git-dir gagal" : "HEAD SHA hasil salin tidak cocok dengan sumber")
             logger.log(
                 level: .error,
                 category: .projection,
                 action: "move_project_failed",
-                message: "rsync gagal memindahkan \(project.name) ke \(targetPool.name): \(err)",
+                message: "rsync gagal memindahkan \(project.name) ke \(targetPool.name): \(errDetail)",
                 poolName: targetPool.name,
                 projectName: project.name
             )
-            return ActionOutcome(success: false, message: "Gagal menyalin Project ke \(targetPool.name): \(err)")
+            return ActionOutcome(success: false, message: "Gagal menyalin Project ke \(targetPool.name): \(errDetail)")
         }
 
         do {
             if targetPool.kind == .internalPool {
-                // Target adalah disk internal (WorkspaceRoot): hapus symlink lama lalu ganti dengan folder hasil salinan
+                // Target adalah disk internal (WorkspaceRoot): backup sementara symlink lama bila ada, lalu swap
                 if let attrs = try? fm.attributesOfItem(atPath: destProjectURL.path),
                    (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
                     try fm.removeItem(atPath: destProjectURL.path)
@@ -789,28 +851,51 @@ public final class RepoIndexer: @unchecked Sendable {
                 try fm.moveItem(at: stagingURL, to: destProjectURL)
                 try fm.removeItem(atPath: project.physicalPath)
             } else {
-                // Target adalah Storage Pool eksternal: pindahkan staging -> destProject, hapus sumber, lalu buat symlink
+                // Zero-Data-Loss Atomic Swap:
+                // 1) staging -> tujuan SSD, 2) sumber -> backup sementara, 3) buat & verifikasi symlink, 4) hapus backup.
+                let sourceBackupURL = sourceURL.deletingLastPathComponent()
+                    .appendingPathComponent(".\(project.name).prodock-orig-\(String(UUID().uuidString.prefix(6)))", isDirectory: true)
                 try fm.moveItem(at: stagingURL, to: destProjectURL)
-                try fm.removeItem(atPath: project.physicalPath)
-                let linkPath = project.workspaceProjectionPath
-                if let attrs = try? fm.attributesOfItem(atPath: linkPath),
-                   (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-                    try fm.removeItem(atPath: linkPath)
-                }
-                if !fm.fileExists(atPath: linkPath) {
-                    try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: destProjectURL.path)
+                do {
+                    try fm.moveItem(at: sourceURL, to: sourceBackupURL)
+                    let linkPath = project.workspaceProjectionPath
+                    if let attrs = try? fm.attributesOfItem(atPath: linkPath),
+                       (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                        try fm.removeItem(atPath: linkPath)
+                    }
+                    if !fm.fileExists(atPath: linkPath) {
+                        try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: destProjectURL.path)
+                    }
+                    let eval = evaluateProjection(physicalPath: destProjectURL.path, projectionPath: linkPath, isExternal: true)
+                    guard eval.status == .synced else {
+                        throw NSError(domain: "ProDock", code: 500, userInfo: [NSLocalizedDescriptionKey: "Verifikasi symlink gagal setelah swap: \(eval.detail)"])
+                    }
+                    try? fm.removeItem(at: sourceBackupURL)
+                } catch {
+                    if fm.fileExists(atPath: sourceBackupURL.path) && !fm.fileExists(atPath: sourceURL.path) {
+                        try? fm.moveItem(at: sourceBackupURL, to: sourceURL)
+                    }
+                    throw error
                 }
             }
 
+            let reclaimedText = DiskSpaceInfo.formatBytes(totalSourceBytes)
             logger.log(
                 level: .info,
                 category: .projection,
                 action: "move_project_success",
-                message: "Project '\(project.name)' dipindahkan dari \(project.storagePoolName) ke \(targetPool.name)",
+                message: "Project '\(project.name)' dipindahkan dari \(project.storagePoolName) ke \(targetPool.name) (hemat sumber \(reclaimedText))",
                 poolName: targetPool.name,
-                projectName: project.name
+                projectName: project.name,
+                metadata: [
+                    "reclaimed_bytes": "\(totalSourceBytes)",
+                    "excluded_build_artifacts": excludeBuildArtifacts ? "true" : "false"
+                ]
             )
-            return ActionOutcome(success: true, message: "Project '\(project.name)' berhasil dipindahkan ke \(targetPool.name).")
+            return ActionOutcome(
+                success: true,
+                message: "Project '\(project.name)' berhasil dipindahkan ke \(targetPool.name) (\(reclaimedText) dibebaskan dari \(project.storagePoolName))."
+            )
         } catch {
             logger.log(
                 level: .error,

@@ -233,8 +233,16 @@ public final class AppViewModel: ObservableObject {
 
     // Milestone 5: Sleep Guard & Checkpoints State
     @Published public var sleepGuardStates: [UUID: SleepGuardPoolState] = [:]
+    @Published public var lastSleepDrillReport: SleepGuardDrillReport?
     private var sleepSessionActive = false
     private var detachedPoolIDsDuringSleep = Set<UUID>()
+
+    // Internal Disk Relief Advisor & Offload State
+    @Published public var internalReliefReport: InternalDiskReliefReport?
+    @Published public var showInternalOffloadSheet: Bool = false
+    @Published public var selectedOffloadProjectIDs: Set<String> = []
+    @Published public var offloadExcludeBuildArtifacts: Bool = true
+    @Published public var isOffloadingRepos: Bool = false
 
     // Debug Log Filter State
     @Published public var logFilterLevel: LogLevel? = nil
@@ -260,6 +268,7 @@ public final class AppViewModel: ObservableObject {
     public let scratchAuditor: AgentScratchAuditor
     public let checkpointManager: CheckpointManager
     public let sleepGuardManager: SleepGuardManager
+    public let internalDiskAdvisor: InternalDiskAdvisor
 
     public var onOpenMainWindow: ((SidebarSection) -> Void)?
     public var onQuit: (() -> Void)?
@@ -298,6 +307,11 @@ public final class AppViewModel: ObservableObject {
             processInspector: manager.processInspector,
             logger: logger
         )
+        let internalDiskAdvisor = InternalDiskAdvisor(
+            repoIndexer: repoIndexer,
+            processInspector: manager.processInspector,
+            logger: logger
+        )
 
         self.logger = logger
         self.store = store
@@ -318,6 +332,7 @@ public final class AppViewModel: ObservableObject {
         self.scratchAuditor = scratchAuditor
         self.checkpointManager = checkpointManager
         self.sleepGuardManager = sleepGuardManager
+        self.internalDiskAdvisor = internalDiskAdvisor
 
         let loadedConfig = store.loadConfig()
         self.config = loadedConfig
@@ -346,11 +361,19 @@ public final class AppViewModel: ObservableObject {
             refreshNow(triggerRepoScan: true)
             refreshDebugLogs()
         } else {
-            self.snapshots = loadedConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            let initSnaps = loadedConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            self.snapshots = initSnaps
             self.contextAudits = loadedIndex.projects.prefix(12).map { contextManager.auditProject(project: $0) }
             if let first = loadedIndex.projects.first {
                 self.activeHandoff = resumeManager.buildHandoffBundle(project: first, sessionIndex: self.sessionIndex)
             }
+            self.internalReliefReport = internalDiskAdvisor.analyze(
+                config: loadedConfig,
+                poolSnapshots: initSnaps,
+                repoIndex: loadedIndex,
+                cacheSnapshot: self.cacheSnapshot,
+                sessionIndex: self.sessionIndex
+            )
             self.debugLogs = logger.query(limit: 40)
         }
     }
@@ -479,6 +502,8 @@ public final class AppViewModel: ObservableObject {
                 self.isRefreshing = false
                 if triggerRepoScan {
                     self.scanRepoIndex()
+                } else if self.internalReliefReport == nil {
+                    self.refreshInternalDiskAdvisor()
                 }
             }
         }
@@ -504,6 +529,7 @@ public final class AppViewModel: ObservableObject {
                 if self.selectedProjectID == nil || !updatedIndex.projects.contains(where: { $0.id == self.selectedProjectID }) {
                     self.selectedProjectID = updatedIndex.projects.first?.id
                 }
+                self.refreshInternalDiskAdvisor()
                 self.refreshDebugLogs()
             }
         }
@@ -558,10 +584,15 @@ public final class AppViewModel: ObservableObject {
         refreshDebugLogs()
     }
 
-    public func moveProject(project: IndexedProject, toPool targetPool: StoragePool) {
+    public func moveProject(project: IndexedProject, toPool targetPool: StoragePool, excludeBuildArtifacts: Bool = false) {
         let currentConfig = config
         ioQueue.submit(name: "Pindah Project \(project.name)", poolName: targetPool.name) { [repoIndexer, manager] in
-            let outcome = repoIndexer.moveProject(project: project, toPool: targetPool, config: currentConfig)
+            let outcome = repoIndexer.moveProject(
+                project: project,
+                toPool: targetPool,
+                config: currentConfig,
+                excludeBuildArtifacts: excludeBuildArtifacts
+            )
             if outcome.success {
                 let snaps = currentConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
                 let idx = repoIndexer.scanAll(config: currentConfig, poolSnapshots: snaps)
@@ -575,7 +606,72 @@ public final class AppViewModel: ObservableObject {
                 if let newIdx = result.2 {
                     self.snapshots = result.1
                     self.repoIndex = newIdx
+                    self.refreshInternalDiskAdvisor()
                 }
+                self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func refreshInternalDiskAdvisor() {
+        let currentConfig = config
+        let currentSnaps = snapshots
+        let currentIdx = repoIndex
+        let currentCache = cacheSnapshot
+        let currentSess = sessionIndex
+        ioQueue.submit(name: "Analisis Ruang Disk Internal") { [internalDiskAdvisor] in
+            internalDiskAdvisor.analyze(
+                config: currentConfig,
+                poolSnapshots: currentSnaps,
+                repoIndex: currentIdx,
+                cacheSnapshot: currentCache,
+                sessionIndex: currentSess
+            )
+        } completion: { [weak self] report in
+            DispatchQueue.main.async {
+                self?.internalReliefReport = report
+                self?.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func openInternalOffloadSheet() {
+        if let report = internalReliefReport {
+            selectedOffloadProjectIDs = Set(report.internalRepoCandidates.filter(\.isReadyToOffload).map(\.id))
+        } else {
+            selectedOffloadProjectIDs = Set(repoIndex.projects.filter { !$0.isExternal }.map(\.id))
+        }
+        showInternalOffloadSheet = true
+    }
+
+    public func offloadSelectedInternalRepos(toPool targetPool: StoragePool, excludeBuildArtifacts: Bool) {
+        let selectedIDs = selectedOffloadProjectIDs
+        let targets = repoIndex.projects.filter { selectedIDs.contains($0.id) && !$0.isExternal }
+        guard !targets.isEmpty else { return }
+
+        isOffloadingRepos = true
+        let currentConfig = config
+        ioQueue.submit(name: "Pindahkan \(targets.count) Repo Internal ke \(targetPool.name)", poolName: targetPool.name) { [internalDiskAdvisor, repoIndexer, manager] in
+            let outcome = internalDiskAdvisor.offloadRepos(
+                projects: targets,
+                toPool: targetPool,
+                config: currentConfig,
+                excludeBuildArtifacts: excludeBuildArtifacts,
+                dryRun: false
+            )
+            let snaps = currentConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            let idx = repoIndexer.scanAll(config: currentConfig, poolSnapshots: snaps)
+            return (outcome, snaps, idx)
+        } completion: { [weak self] tuple in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isOffloadingRepos = false
+                self.showInternalOffloadSheet = false
+                self.snapshots = tuple.1
+                self.repoIndex = tuple.2
+                let failed = tuple.0.results.filter { !$0.success }
+                self.banner = BannerFeedback(isError: !failed.isEmpty && failed.count == tuple.0.results.count, message: tuple.0.summaryMessage)
+                self.refreshInternalDiskAdvisor()
                 self.refreshDebugLogs()
             }
         }
@@ -817,22 +913,38 @@ public final class AppViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
-    public func handleWillSleep() {
+    public func handleWillSleepSynchronously(budgetSeconds: TimeInterval = 3.5) {
         sleepSessionActive = true
         detachedPoolIDsDuringSleep.removeAll()
+        _ = sleepGuardManager.prepareForSleep(
+            pools: config.storagePools,
+            projects: repoIndex.projects,
+            snapshots: snapshots,
+            budgetSeconds: budgetSeconds
+        )
+        sleepGuardStates = sleepGuardManager.currentStates()
+        refreshDebugLogs()
+    }
+
+    public func handleWillSleep() {
+        handleWillSleepSynchronously(budgetSeconds: 3.5)
+    }
+
+    public func runSleepGuardDrill() {
         let currentPools = config.storagePools
         let currentProjects = repoIndex.projects
         let currentSnaps = snapshots
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            _ = self.sleepGuardManager.prepareForSleep(
+        ioQueue.submit(name: "Uji Kesiapan Sleep Guard") { [sleepGuardManager] in
+            sleepGuardManager.runReadinessDrill(
                 pools: currentPools,
                 projects: currentProjects,
                 snapshots: currentSnaps
             )
-            let nextStates = self.sleepGuardManager.currentStates()
+        } completion: { [weak self] report in
             DispatchQueue.main.async {
-                self.sleepGuardStates = nextStates
+                guard let self else { return }
+                self.lastSleepDrillReport = report
+                self.banner = BannerFeedback(isError: !report.withinBudget, message: report.summaryMessage)
                 self.refreshDebugLogs()
             }
         }

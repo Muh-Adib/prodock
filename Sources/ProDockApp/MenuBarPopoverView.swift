@@ -132,13 +132,22 @@ struct MenuBarPopoverView: View {
     private var summaryTilesRow: some View {
         HStack(spacing: 10) {
             if let internalSnap = viewModel.internalSnapshot, let sp = internalSnap.targetSpace {
-                MetricTile(
-                    title: "Internal Mac",
-                    value: DiskSpaceInfo.formatBytes(sp.freeBytes),
-                    subtitle: "Bebas dari \(DiskSpaceInfo.formatBytes(sp.totalBytes))",
-                    systemImage: "internaldrive",
-                    tint: internalSnap.isLowSpace ? .red : ModuleAccent.drivesGuard.color
-                )
+                let internalRepos = viewModel.repoIndex.projects.filter { !$0.isExternal }.count
+                let sub = (internalSnap.isLowSpace && internalRepos > 0)
+                    ? "\(internalRepos) repo internal · Klik offload"
+                    : "Bebas dari \(DiskSpaceInfo.formatBytes(sp.totalBytes))"
+                Button {
+                    viewModel.onOpenMainWindow?(.drivesGuard)
+                } label: {
+                    MetricTile(
+                        title: "Internal Mac",
+                        value: DiskSpaceInfo.formatBytes(sp.freeBytes),
+                        subtitle: sub,
+                        systemImage: "internaldrive",
+                        tint: internalSnap.isLowSpace ? .red : ModuleAccent.drivesGuard.color
+                    )
+                }
+                .buttonStyle(.plain)
             } else {
                 MetricTile(
                     title: "Internal Mac",

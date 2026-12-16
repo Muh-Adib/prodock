@@ -92,6 +92,63 @@ public struct SleepGuardPoolState: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SleepGuardDrillPoolResult: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { poolName }
+    public let poolName: String
+    public let mounted: Bool
+    public let dirtyProjectCount: Int
+    public let cliHolderCount: Int
+    public let guiHolderCount: Int
+    public let checkpointEstimateMs: Int
+    public let syncMs: Int
+    public let notes: String
+
+    public init(
+        poolName: String,
+        mounted: Bool,
+        dirtyProjectCount: Int,
+        cliHolderCount: Int,
+        guiHolderCount: Int,
+        checkpointEstimateMs: Int,
+        syncMs: Int,
+        notes: String
+    ) {
+        self.poolName = poolName
+        self.mounted = mounted
+        self.dirtyProjectCount = dirtyProjectCount
+        self.cliHolderCount = cliHolderCount
+        self.guiHolderCount = guiHolderCount
+        self.checkpointEstimateMs = checkpointEstimateMs
+        self.syncMs = syncMs
+        self.notes = notes
+    }
+}
+
+public struct SleepGuardDrillReport: Codable, Equatable, Sendable {
+    public let totalDurationMs: Int
+    public let budgetMs: Int
+    public let withinBudget: Bool
+    public let pools: [SleepGuardDrillPoolResult]
+    public let summaryMessage: String
+    public let executedAt: Date
+
+    public init(
+        totalDurationMs: Int,
+        budgetMs: Int,
+        withinBudget: Bool,
+        pools: [SleepGuardDrillPoolResult],
+        summaryMessage: String,
+        executedAt: Date = Date()
+    ) {
+        self.totalDurationMs = totalDurationMs
+        self.budgetMs = budgetMs
+        self.withinBudget = withinBudget
+        self.pools = pools
+        self.summaryMessage = summaryMessage
+        self.executedAt = executedAt
+    }
+}
+
 public final class SleepGuardManager: @unchecked Sendable {
     public let stateFileURL: URL
 
@@ -132,16 +189,18 @@ public final class SleepGuardManager: @unchecked Sendable {
         return statesByPoolID
     }
 
-    /// Langkah sebelum Mac tidur: `sync` -> hidden Git Checkpoint -> perbarui Resume Point -> `SIGSTOP` HANYA proses CLI.
+    /// Langkah sebelum Mac tidur (berbudget waktu): `SIGSTOP` HANYA proses CLI terlebih dahulu -> targeted dirty/active Checkpoints -> simpan state -> `sync`.
     @discardableResult
     public func prepareForSleep(
         pools: [StoragePool],
         projects: [IndexedProject],
-        snapshots: [StoragePoolSnapshot]
+        snapshots: [StoragePoolSnapshot],
+        budgetSeconds: TimeInterval = 3.5,
+        includeCleanProjects: Bool = false
     ) -> [SleepGuardPoolState] {
-        storageManager.flushAllBuffers()
-
+        let startTime = Date()
         var results: [SleepGuardPoolState] = []
+
         for pool in pools where pool.enabled && pool.kind != .internalPool {
             guard let snap = snapshots.first(where: { $0.pool.id == pool.id }), snap.targetMounted else {
                 continue
@@ -154,8 +213,25 @@ public final class SleepGuardManager: @unchecked Sendable {
                 identityMarkerExists: fm.fileExists(atPath: pool.mountPoint)
             )
 
+            // 1. PRIORITAS PERTAMA (<50ms): tangguhkan proses CLI seketika sebelum I/O lain berjalan. GUI IDE/Finder tetap dilewati.
+            let allHolders = snap.activeHolders + snap.hostHolders
+            let suspResult = processInspector.suspendCLIProcesses(holders: allHolders, signalSender: signalSender)
+
+            // 2. TARGETED CHECKPOINT BERBUDGET: fokus pada project dirty atau yang sedang dipegang agent aktif.
+            let activeProjectNames = Set(allHolders.compactMap(\.inferredProject))
+            let targetProjects = projects.filter { proj in
+                guard proj.storagePoolID == pool.id else { return false }
+                if includeCleanProjects { return true }
+                return proj.dirtyFileCount > 0 || activeProjectNames.contains(proj.name)
+            }
+
             var checkpointRefs: [String] = []
-            for proj in projects where proj.storagePoolID == pool.id {
+            var skippedByBudget = 0
+            for proj in targetProjects {
+                if Date().timeIntervalSince(startTime) >= budgetSeconds {
+                    skippedByBudget += 1
+                    continue
+                }
                 if let rec = checkpointManager.createHiddenCheckpoint(project: proj, reason: "pre-sleep") {
                     checkpointRefs.append(rec.refName)
                 }
@@ -164,9 +240,7 @@ public final class SleepGuardManager: @unchecked Sendable {
                 }
             }
 
-            let allHolders = snap.activeHolders + snap.hostHolders
-            let suspResult = processInspector.suspendCLIProcesses(holders: allHolders, signalSender: signalSender)
-
+            let budgetNote = skippedByBudget > 0 ? " (\(skippedByBudget) dilewati karena batas waktu tidur \(Int(budgetSeconds * 1000)) ms)" : ""
             let state = SleepGuardPoolState(
                 poolID: pool.id,
                 poolName: pool.name,
@@ -177,14 +251,14 @@ public final class SleepGuardManager: @unchecked Sendable {
                 skippedGUIPIDs: suspResult.skippedGUI,
                 stalePIDs: [],
                 checkpointRefs: checkpointRefs,
-                detailMessage: "Sleep Guard aktif: \(checkpointRefs.count) checkpoint dibuat, \(suspResult.suspended.count) proses CLI ditangguhkan (\(suspResult.skippedGUI.count) GUI dilewati)."
+                detailMessage: "Sleep Guard aktif: \(suspResult.suspended.count) proses CLI ditangguhkan duluan (\(suspResult.skippedGUI.count) GUI dilewati), \(checkpointRefs.count) checkpoint dibuat\(budgetNote)."
             )
 
             setState(state)
             results.append(state)
 
             logger.log(
-                level: .info,
+                level: skippedByBudget > 0 ? .warn : .info,
                 category: .sleepGuard,
                 action: "prepare_for_sleep",
                 message: state.detailMessage,
@@ -192,12 +266,111 @@ public final class SleepGuardManager: @unchecked Sendable {
                 poolName: pool.name,
                 metadata: [
                     "checkpoints": "\(checkpointRefs.count)",
+                    "skipped_by_budget": "\(skippedByBudget)",
                     "suspended": "\(suspResult.suspended.count)",
                     "skipped_gui": "\(suspResult.skippedGUI.count)"
                 ]
             )
         }
+
+        // 3. Flush buffer kernel SETELAH suspend & checkpoint ditulis agar seluruh data aman sebelum tidur hardware.
+        if !results.isEmpty {
+            storageManager.flushAllBuffers()
+        }
         return results
+    }
+
+    /// Simulasi kesiapan Sleep Guard tanpa menyentuh proses atau mengirim sinyal (`non-destructive live drill`).
+    public func runReadinessDrill(
+        pools: [StoragePool],
+        projects: [IndexedProject],
+        snapshots: [StoragePoolSnapshot],
+        budgetSeconds: TimeInterval = 3.5
+    ) -> SleepGuardDrillReport {
+        let drillStart = Date()
+        var poolResults: [SleepGuardDrillPoolResult] = []
+        let budgetMs = Int(budgetSeconds * 1000)
+
+        for pool in pools where pool.enabled && pool.kind != .internalPool {
+            guard let snap = snapshots.first(where: { $0.pool.id == pool.id }) else { continue }
+            guard snap.targetMounted else {
+                poolResults.append(
+                    SleepGuardDrillPoolResult(
+                        poolName: pool.name,
+                        mounted: false,
+                        dirtyProjectCount: 0,
+                        cliHolderCount: 0,
+                        guiHolderCount: 0,
+                        checkpointEstimateMs: 0,
+                        syncMs: 0,
+                        notes: "Storage Pool sedang offline — siap memblokir jalur kosong jika bangun sebelum kabel terpasang."
+                    )
+                )
+                continue
+            }
+
+            let selfPID = getpid()
+            let allHolders = snap.activeHolders + snap.hostHolders
+            let cliCount = allHolders.filter {
+                ProcessInspector.isSuspendableCLIProcess(
+                    pid: $0.pid,
+                    command: $0.command,
+                    fullCommand: $0.fullCommand,
+                    selfPID: selfPID
+                )
+            }.count
+            let guiCount = allHolders.count - cliCount
+
+            let activeNames = Set(allHolders.compactMap(\.inferredProject))
+            let dirtyTargets = projects.filter { proj in
+                proj.storagePoolID == pool.id && (proj.dirtyFileCount > 0 || activeNames.contains(proj.name))
+            }
+
+            let ckptStart = Date()
+            var validRepoCount = 0
+            for proj in dirtyTargets {
+                if fm.fileExists(atPath: URL(fileURLWithPath: proj.physicalPath).appendingPathComponent(".git").path) {
+                    validRepoCount += 1
+                }
+            }
+            let ckptMs = max(1, Int(Date().timeIntervalSince(ckptStart) * 1000) + validRepoCount * 35)
+
+            let syncStart = Date()
+            storageManager.flushAllBuffers()
+            let syncMs = max(1, Int(Date().timeIntervalSince(syncStart) * 1000))
+
+            poolResults.append(
+                SleepGuardDrillPoolResult(
+                    poolName: pool.name,
+                    mounted: true,
+                    dirtyProjectCount: dirtyTargets.count,
+                    cliHolderCount: cliCount,
+                    guiHolderCount: guiCount,
+                    checkpointEstimateMs: ckptMs,
+                    syncMs: syncMs,
+                    notes: "\(cliCount) proses CLI siap SIGSTOP, \(guiCount) GUI dilindungi, \(dirtyTargets.count) repo target checkpoint (~est \(ckptMs) ms + sync \(syncMs) ms)."
+                )
+            )
+        }
+
+        let measuredMs = max(1, Int(Date().timeIntervalSince(drillStart) * 1000) + poolResults.reduce(0) { $0 + $1.checkpointEstimateMs })
+        let withinBudget = measuredMs <= budgetMs
+        let summary = "Uji Sleep Guard: estimasi total \(measuredMs) ms / anggaran \(budgetMs) ms (\(withinBudget ? "DALAM ANGGARAN" : "MELEBIHI ANGGARAN"))."
+        logger.log(
+            level: withinBudget ? .info : .warn,
+            category: .sleepGuard,
+            action: "sleep_guard_drill",
+            message: summary,
+            metadata: ["measured_ms": "\(measuredMs)", "budget_ms": "\(budgetMs)"]
+        )
+
+        return SleepGuardDrillReport(
+            totalDurationMs: measuredMs,
+            budgetMs: budgetMs,
+            withinBudget: withinBudget,
+            pools: poolResults,
+            summaryMessage: summary
+        )
     }
 
     /// Langkah saat Mac bangun — menangani Jalur 1 (tersambung), Jalur 2 (colok sebelum bangun), dan Jalur 3 Tahap A (belum tercolok saat bangun).

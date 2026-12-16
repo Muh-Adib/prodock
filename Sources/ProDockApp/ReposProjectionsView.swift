@@ -706,9 +706,11 @@ struct ProjectInspectorPane: View {
 @MainActor
 final class MoveProjectFormState: ObservableObject {
     @Published var selectedTargetPoolID: UUID
+    @Published var excludeBuildArtifacts: Bool
 
-    init(initialPoolID: UUID) {
+    init(initialPoolID: UUID, excludeBuildArtifacts: Bool) {
         self.selectedTargetPoolID = initialPoolID
+        self.excludeBuildArtifacts = excludeBuildArtifacts
     }
 }
 
@@ -721,7 +723,7 @@ struct MoveProjectSheetView: View {
         self.project = project
         self.viewModel = viewModel
         let fallback = viewModel.config.storagePools.first(where: { $0.id != project.storagePoolID })?.id ?? project.storagePoolID
-        self.form = MoveProjectFormState(initialPoolID: fallback)
+        self.form = MoveProjectFormState(initialPoolID: fallback, excludeBuildArtifacts: !project.isExternal)
     }
 
     var body: some View {
@@ -729,7 +731,7 @@ struct MoveProjectSheetView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Pindah Storage Pool: \(project.name)")
                 .font(.headline)
-            Text("Dari \(project.storagePoolName) (\(project.physicalPath)). ProDock memastikan nol Active Holder sebelum menyalin via rsync.")
+            Text("Dari \(project.storagePoolName) (\(project.physicalPath)). ProDock memverifikasi nol Active Holder, kapasitas tujuan, dan HEAD SHA via atomic swap.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -740,9 +742,13 @@ struct MoveProjectSheetView: View {
             } else {
                 Picker("Storage Pool Tujuan:", selection: $form.selectedTargetPoolID) {
                     ForEach(candidates) { snap in
-                        Text("\(snap.pool.name) (\(snap.pool.mountPoint))").tag(snap.pool.id)
+                        let freeStr = snap.targetSpace.map { " — bebas \(DiskSpaceInfo.formatBytes($0.freeBytes))" } ?? ""
+                        Text("\(snap.pool.name) (\(snap.pool.mountPoint))\(freeStr)").tag(snap.pool.id)
                     }
                 }
+
+                Toggle("Lewati build cache (.next, dist, .turbo, target) saat menyalin", isOn: $form.excludeBuildArtifacts)
+                    .font(.caption)
             }
 
             HStack {
@@ -754,7 +760,11 @@ struct MoveProjectSheetView: View {
 
                 Button("Pindahkan Aman") {
                     if let targetPool = viewModel.config.storagePools.first(where: { $0.id == form.selectedTargetPoolID }) {
-                        viewModel.moveProject(project: project, toPool: targetPool)
+                        viewModel.moveProject(
+                            project: project,
+                            toPool: targetPool,
+                            excludeBuildArtifacts: form.excludeBuildArtifacts
+                        )
                     }
                     viewModel.showMoveProjectSheet = false
                 }
@@ -763,7 +773,7 @@ struct MoveProjectSheetView: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 510)
     }
 
 }
