@@ -133,9 +133,15 @@ struct MenuBarPopoverView: View {
         HStack(spacing: 10) {
             if let internalSnap = viewModel.internalSnapshot, let sp = internalSnap.targetSpace {
                 let internalRepos = viewModel.repoIndex.projects.filter { !$0.isExternal }.count
-                let sub = (internalSnap.isLowSpace && internalRepos > 0)
-                    ? "\(internalRepos) repo internal · Klik offload"
-                    : "Bebas dari \(DiskSpaceInfo.formatBytes(sp.totalBytes))"
+                let sub: String = {
+                    if let pressure = viewModel.systemPressure, pressure.swapStarvationRisk {
+                        return "Swap \(DiskSpaceInfo.formatBytes(pressure.swapUsedBytes)) · Risiko penuh"
+                    }
+                    if internalSnap.isLowSpace && internalRepos > 0 {
+                        return "\(internalRepos) repo internal · Klik offload"
+                    }
+                    return "Bebas dari \(DiskSpaceInfo.formatBytes(sp.totalBytes))"
+                }()
                 Button {
                     viewModel.onOpenMainWindow?(.drivesGuard)
                 } label: {

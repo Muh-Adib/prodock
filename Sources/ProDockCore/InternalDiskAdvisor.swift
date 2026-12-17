@@ -36,6 +36,46 @@ public struct InternalRepoOffloadCandidate: Codable, Identifiable, Equatable, Se
     }
 }
 
+public enum DeveloperCacheCategory: String, Codable, Equatable, Sendable {
+    case regeneratableCache
+    case agentArchiveCandidate
+    case reviewManual
+
+    public var badgeText: String {
+        switch self {
+        case .regeneratableCache: return "AMAN DIBERSIHKAN"
+        case .agentArchiveCandidate: return "ARSIP KE SSD"
+        case .reviewManual: return "TINJAU MANUAL"
+        }
+    }
+}
+
+public struct DeveloperCacheItem: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { path }
+    public let name: String
+    public let path: String
+    public let sizeBytes: Int64
+    public let category: DeveloperCacheCategory
+    public let safeToCleanDirectly: Bool
+    public let hint: String
+
+    public init(
+        name: String,
+        path: String,
+        sizeBytes: Int64,
+        category: DeveloperCacheCategory,
+        safeToCleanDirectly: Bool,
+        hint: String
+    ) {
+        self.name = name
+        self.path = path
+        self.sizeBytes = sizeBytes
+        self.category = category
+        self.safeToCleanDirectly = safeToCleanDirectly
+        self.hint = hint
+    }
+}
+
 public struct InternalDiskReliefReport: Codable, Equatable, Sendable {
     public let internalFreeBytes: Int64
     public let internalTotalBytes: Int64
@@ -47,6 +87,8 @@ public struct InternalDiskReliefReport: Codable, Equatable, Sendable {
     public let internalArtifactBytes: Int64
     public let internalPackageStoreBytes: Int64
     public let internalAgentSessionBytes: Int64
+    public let developerCaches: [DeveloperCacheItem]
+    public let totalRegeneratableCacheBytes: Int64
     public let recommendedTargetPoolID: UUID?
     public let recommendedTargetPoolName: String?
     public let recommendedTargetFreeBytes: Int64
@@ -66,6 +108,8 @@ public struct InternalDiskReliefReport: Codable, Equatable, Sendable {
         internalArtifactBytes: Int64,
         internalPackageStoreBytes: Int64,
         internalAgentSessionBytes: Int64,
+        developerCaches: [DeveloperCacheItem] = [],
+        totalRegeneratableCacheBytes: Int64 = 0,
         recommendedTargetPoolID: UUID?,
         recommendedTargetPoolName: String?,
         recommendedTargetFreeBytes: Int64,
@@ -84,6 +128,8 @@ public struct InternalDiskReliefReport: Codable, Equatable, Sendable {
         self.internalArtifactBytes = internalArtifactBytes
         self.internalPackageStoreBytes = internalPackageStoreBytes
         self.internalAgentSessionBytes = internalAgentSessionBytes
+        self.developerCaches = developerCaches
+        self.totalRegeneratableCacheBytes = totalRegeneratableCacheBytes
         self.recommendedTargetPoolID = recommendedTargetPoolID
         self.recommendedTargetPoolName = recommendedTargetPoolName
         self.recommendedTargetFreeBytes = recommendedTargetFreeBytes
@@ -247,6 +293,9 @@ public final class InternalDiskAdvisor: @unchecked Sendable {
         let projectedFree = internalFree + offloadableRepoBytes
         let projectedPct = internalTotal > 0 ? (Double(projectedFree) / Double(internalTotal)) * 100.0 : internalFreePct
 
+        let devCaches = scanDeveloperAndAgentCaches()
+        let totalRegeneratable = devCaches.filter(\.safeToCleanDirectly).reduce(Int64(0)) { $0 + $1.sizeBytes }
+
         let summary: String
         if candidates.isEmpty {
             summary = "Tidak ada repo lokal tersimpan di disk internal."
@@ -264,7 +313,8 @@ public final class InternalDiskAdvisor: @unchecked Sendable {
             metadata: [
                 "internal_free_bytes": "\(internalFree)",
                 "internal_repos": "\(candidates.count)",
-                "offloadable_repo_bytes": "\(offloadableRepoBytes)"
+                "offloadable_repo_bytes": "\(offloadableRepoBytes)",
+                "regeneratable_dev_cache_bytes": "\(totalRegeneratable)"
             ]
         )
 
@@ -279,6 +329,8 @@ public final class InternalDiskAdvisor: @unchecked Sendable {
             internalArtifactBytes: internalArtifactBytes,
             internalPackageStoreBytes: internalPackageStoreBytes,
             internalAgentSessionBytes: internalAgentSessionBytes,
+            developerCaches: devCaches,
+            totalRegeneratableCacheBytes: totalRegeneratable,
             recommendedTargetPoolID: bestTarget?.pool.id,
             recommendedTargetPoolName: bestTarget?.pool.name,
             recommendedTargetFreeBytes: targetFree,
@@ -286,6 +338,129 @@ public final class InternalDiskAdvisor: @unchecked Sendable {
             projectedFreePercentAfterRepoOffload: projectedPct,
             summaryMessage: summary
         )
+    }
+
+    public func scanDeveloperAndAgentCaches(
+        homeDirectory: URL? = nil,
+        minimumBytes: Int64 = 50 * 1024 * 1024
+    ) -> [DeveloperCacheItem] {
+        let home = homeDirectory ?? fm.homeDirectoryForCurrentUser
+        let specs: [(name: String, relPath: String, category: DeveloperCacheCategory, safeDirect: Bool, hint: String)] = [
+            ("uv Python Cache", ".cache/uv", .regeneratableCache, true, "Cache wheel/paket uv — otomatis diunduh ulang jika dibutuhkan"),
+            ("Playwright Browsers Cache", "Library/Caches/ms-playwright", .regeneratableCache, true, "Binary browser uji Playwright — aman dipasang ulang via playwright install"),
+            ("pnpm Cache", "Library/Caches/pnpm", .regeneratableCache, true, "Cache HTTP pnpm — aman dibersihkan"),
+            ("Bun Caches", "Library/Caches/bun", .regeneratableCache, true, "Cache runtime Bun — aman dibersihkan"),
+            ("Homebrew Download Cache", "Library/Caches/Homebrew", .regeneratableCache, true, "Arsip unduhan formula/cask Homebrew yang sudah terpasang"),
+            ("Prisma Engine Cache", ".cache/prisma", .regeneratableCache, true, "Binary engine Prisma — otomatis diunduh ulang saat generate"),
+            ("Antigravity Worktrees", ".gemini/antigravity/worktrees", .agentArchiveCandidate, false, "Worktree agen lokal — tinjau atau pindahkan/bersihkan manual sebelum hapus"),
+            ("Antigravity Brain Artifacts", ".gemini/antigravity/brain", .agentArchiveCandidate, false, "Artifak/snapshot percakapan agen — arsipkan atau tinjau manual"),
+            ("Antigravity IDE Brain", ".gemini/antigravity-ide/brain", .agentArchiveCandidate, false, "Artifak sesi IDE agen — tinjau manual"),
+            ("Codex Runtimes Cache", ".cache/codex-runtimes", .reviewManual, false, "Runtime tool Codex — tinjau sebelum menghapus saat sesi aktif"),
+            ("macOS Trash (~/.Trash)", ".Trash", .reviewManual, false, "Berkas yang sudah masuk Trash — kosongkan secara sadar di Finder bila tidak perlu dipulihkan")
+        ]
+
+        var items: [DeveloperCacheItem] = []
+        for spec in specs {
+            let url = home.appendingPathComponent(spec.relPath)
+            guard fm.fileExists(atPath: url.path) else { continue }
+            let size = ArtifactCleaner.measureDirectoryBytesWithStatus(at: url, shell: shell, timeout: 12.0).bytes
+            guard size >= minimumBytes else { continue }
+            items.append(
+                DeveloperCacheItem(
+                    name: spec.name,
+                    path: url.path,
+                    sizeBytes: size,
+                    category: spec.category,
+                    safeToCleanDirectly: spec.safeDirect,
+                    hint: spec.hint
+                )
+            )
+        }
+        return items.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    public func cleanRegeneratableCaches(items: [DeveloperCacheItem]) -> ArtifactCleanOutcome {
+        var deleted = 0
+        var skipped = 0
+        var reclaimed: Int64 = 0
+        var errors: [String] = []
+
+        for item in items {
+            guard item.safeToCleanDirectly, item.category == .regeneratableCache else {
+                skipped += 1
+                errors.append("\(item.name): ditolak (bukan regeneratable cache).")
+                continue
+            }
+            guard fm.fileExists(atPath: item.path) else {
+                skipped += 1
+                continue
+            }
+            let holders = processInspector.inspectActiveHolders(mountPoint: item.path)
+            if !holders.isEmpty {
+                skipped += 1
+                let cmds = holders.map { "\($0.command) (PID \($0.pid))" }.joined(separator: ", ")
+                errors.append("\(item.name): sedang dipakai proses \(cmds).")
+                continue
+            }
+            do {
+                try fm.removeItem(atPath: item.path)
+                deleted += 1
+                reclaimed += item.sizeBytes
+            } catch {
+                skipped += 1
+                errors.append("\(item.name): \(error.localizedDescription)")
+            }
+        }
+
+        logger.log(
+            level: errors.isEmpty ? .info : .warn,
+            category: .storage,
+            action: "clean_regeneratable_dev_caches",
+            message: "Membersihkan \(deleted) developer cache (\(DiskSpaceInfo.formatBytes(reclaimed)) dibebaskan)",
+            metadata: ["reclaimed_bytes": "\(reclaimed)", "deleted": "\(deleted)", "skipped": "\(skipped)"]
+        )
+        return ArtifactCleanOutcome(deletedCount: deleted, skippedCount: skipped, reclaimedBytes: reclaimed, errors: errors)
+    }
+
+    public func cleanInternalProjectBuildArtifacts(project: IndexedProject) -> ArtifactCleanOutcome {
+        let projectURL = URL(fileURLWithPath: project.physicalPath, isDirectory: true)
+        let regeneratableDirs = [".next", ".nuxt", "dist", "build", ".turbo", ".cache", ".build"]
+        var deleted = 0
+        var skipped = 0
+        var reclaimed: Int64 = 0
+        var errors: [String] = []
+
+        for rel in regeneratableDirs {
+            let dirURL = projectURL.appendingPathComponent(rel, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let holders = processInspector.inspectActiveHolders(mountPoint: dirURL.path)
+            if !holders.isEmpty {
+                skipped += 1
+                let cmds = holders.map { "\($0.command) (PID \($0.pid))" }.joined(separator: ", ")
+                errors.append("\(project.name)/\(rel): masih dipakai \(cmds).")
+                continue
+            }
+            let size = ArtifactCleaner.measureDirectoryBytesWithStatus(at: dirURL, shell: shell, timeout: 15.0).bytes
+            do {
+                try fm.removeItem(at: dirURL)
+                deleted += 1
+                reclaimed += size
+            } catch {
+                skipped += 1
+                errors.append("\(project.name)/\(rel): \(error.localizedDescription)")
+            }
+        }
+
+        logger.log(
+            level: errors.isEmpty ? .info : .warn,
+            category: .storage,
+            action: "clean_internal_project_artifacts",
+            message: "Membersihkan \(deleted) build artifact di \(project.name) (\(DiskSpaceInfo.formatBytes(reclaimed)) dibebaskan)",
+            projectName: project.name,
+            metadata: ["reclaimed_bytes": "\(reclaimed)", "deleted": "\(deleted)"]
+        )
+        return ArtifactCleanOutcome(deletedCount: deleted, skippedCount: skipped, reclaimedBytes: reclaimed, errors: errors)
     }
 
     public func offloadRepos(

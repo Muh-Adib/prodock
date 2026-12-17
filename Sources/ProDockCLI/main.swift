@@ -3,10 +3,11 @@ import ProDockCore
 
 private func printUsage() {
     let text = """
-    prodock — CLI pengelola Storage Pool, Repo Index, Package Store, Context, Sleep Guard & Tracer gh (v0.6)
+    prodock — CLI pengelola Storage Pool, Repo Index, Package Store, Context, Sleep Guard, Memory Guard & Tracer gh (v0.7)
 
     Pemakaian:
       prodock status
+      prodock memory
       prodock preflight
       prodock pools
       prodock disk internal
@@ -27,6 +28,7 @@ private func printUsage() {
       prodock cache stores
       prodock cache store-apply <pool> --manager <bun|pnpm|npm>
       prodock cache store-revert <pool> --manager <bun|pnpm|npm>
+      prodock cache store-clean <bun|pnpm|npm> [--apply]
       prodock cache clean --stale [--apply]
       prodock cache compact <pool>
       prodock context audit [<project>]
@@ -220,10 +222,32 @@ case "disk":
         let status = cand.blockReason ?? "SIAP PINDAH"
         print("  - \(cand.project.name) | \(DiskSpaceInfo.formatBytes(cand.totalBytes)) (artifact \(DiskSpaceInfo.formatBytes(cand.buildArtifactBytes))) | \(status)")
     }
+    if !report.developerCaches.isEmpty {
+        print("  Developer & Agent Cache Radar:")
+        for c in report.developerCaches {
+            print("    - \(DiskSpaceInfo.formatBytes(c.sizeBytes)) | [\(c.category.badgeText)] \(c.name) (\(c.path))")
+        }
+    }
     if !report.internalRepoCandidates.isEmpty {
         let targetHint = report.recommendedTargetPoolName ?? "DevSSD"
         let quotedHint = targetHint.contains(" ") ? "\"\(targetHint)\"" : targetHint
         print("Preview pindah: prodock repo offload --to \(quotedHint) --all-internal --exclude-build-artifacts")
+    }
+
+case "memory":
+    let config = store.loadConfig()
+    let internalSnap = manager.inspect(pool: config.storagePools.first(where: { $0.kind == .internalPool }) ?? StoragePoolStore.makeDefaultInternalPool())
+    let internalFree = internalSnap.targetSpace?.freeBytes ?? 0
+    let pressure = SystemPressureMonitor().inspect(internalFreeBytes: internalFree, topLimit: 8)
+    print("ProDock Memory & Swap Pressure Guard [\(pressure.swapStarvationRisk ? "RISIKO SWAP STARVATION" : pressure.memoryPressureLevel.badgeText)]:")
+    print("  RAM Fisik      : \(DiskSpaceInfo.formatBytes(pressure.physicalMemoryBytes)) | Aktif: \(DiskSpaceInfo.formatBytes(pressure.activeBytes)) | Wired: \(DiskSpaceInfo.formatBytes(pressure.wiredBytes))")
+    print("  Terkompresi    : \(DiskSpaceInfo.formatBytes(pressure.compressedBytes)) | Bebas: \(DiskSpaceInfo.formatBytes(pressure.freeBytes))")
+    print("  Swap Internal  : \(DiskSpaceInfo.formatBytes(pressure.swapUsedBytes)) / \(DiskSpaceInfo.formatBytes(pressure.swapTotalBytes)) (Disk internal bebas \(DiskSpaceInfo.formatBytes(pressure.internalFreeBytes)))")
+    print("  Saran          : \(pressure.advisoryMessage)")
+    print("  Top Pemakai RAM:")
+    for app in pressure.topMemoryApps {
+        let cliTag = app.isSuspendableCLI ? " [CLI]" : ""
+        print("    - \(DiskSpaceInfo.formatBytes(app.totalRSSBytes)) | \(app.appName) (\(app.processCount) proc)\(cliTag)")
     }
 
 case "preflight":
@@ -773,6 +797,27 @@ case "cache":
             : pkgStoreManager.revertPerVolumeStore(pool: pool, manager: mgr, config: config)
         print(outcome.message)
         exit(outcome.success ? 0 : 1)
+
+    case "store-clean":
+        guard let mgrName = subArgs.first,
+              let mgr = PackageManagerKind(rawValue: mgrName.lowercased()) else {
+            fputs("Pemakaian: prodock cache store-clean <bun|pnpm|npm> [--apply]\n", stderr)
+            exit(2)
+        }
+        let apply = subArgs.contains("--apply")
+        let path = pkgStoreManager.globalLegacyStorePath(for: mgr)
+        let exists = FileManager.default.fileExists(atPath: path)
+        if !apply {
+            let bytes = exists ? ArtifactCleaner.measureDirectoryBytesWithStatus(at: URL(fileURLWithPath: path), shell: ShellRunner.shared, timeout: 45.0).bytes : 0
+            print("[DRY-RUN] Store global \(mgr.displayName): \(DiskSpaceInfo.formatBytes(bytes)) di \(path)")
+            if exists {
+                print("Tambahkan '--apply' untuk menghapus global store lama setelah co-located store aktif di SSD.")
+            }
+        } else {
+            let outcome = pkgStoreManager.cleanGlobalLegacyStore(manager: mgr)
+            print(outcome.message)
+            exit(outcome.success ? 0 : 1)
+        }
 
     case "clean":
         let apply = subArgs.contains("--apply")

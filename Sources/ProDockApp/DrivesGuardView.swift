@@ -48,6 +48,10 @@ struct DrivesGuardView: View {
 
                 topSummaryTiles
 
+                if let pressure = viewModel.systemPressure {
+                    memoryPressureCard(pressure)
+                }
+
                 if let drill = viewModel.lastSleepDrillReport {
                     sleepDrillBanner(drill)
                 }
@@ -213,6 +217,62 @@ struct DrivesGuardView: View {
         .overlay(
             RoundedRectangle(cornerRadius: ConcentricRadius.outer)
                 .stroke((drill.withinBudget ? ModuleAccent.healthLogs.color : Color.orange).opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func memoryPressureCard(_ pressure: SystemPressureSnapshot) -> some View {
+        let tintColor: Color = {
+            if pressure.swapStarvationRisk || pressure.memoryPressureLevel == .critical { return .red }
+            if pressure.memoryPressureLevel == .elevated { return .orange }
+            return ModuleAccent.healthLogs.color
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: pressure.swapStarvationRisk ? "exclamationmark.triangle.fill" : "memorychip")
+                    .foregroundStyle(tintColor)
+                Text("Memory & Swap Pressure Guard")
+                    .font(.subheadline.weight(.semibold))
+                StatusPill(
+                    text: pressure.swapStarvationRisk ? "RISIKO SWAP STARVATION" : pressure.memoryPressureLevel.badgeText,
+                    color: tintColor
+                )
+                Spacer()
+                Text("RAM \(DiskSpaceInfo.formatBytes(pressure.physicalMemoryBytes)) · Terkompresi \(DiskSpaceInfo.formatBytes(pressure.compressedBytes)) · Swap \(DiskSpaceInfo.formatBytes(pressure.swapUsedBytes)) / \(DiskSpaceInfo.formatBytes(pressure.swapTotalBytes))")
+                    .font(.system(.caption2, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(pressure.advisoryMessage)
+                .font(.caption)
+                .foregroundStyle(pressure.swapStarvationRisk ? tintColor : .secondary)
+
+            if !pressure.topMemoryApps.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pressure.topMemoryApps.prefix(5)) { app in
+                            HStack(spacing: 6) {
+                                Text(app.appName)
+                                    .font(.caption2.weight(.semibold))
+                                Text("\(DiskSpaceInfo.formatBytes(app.totalRSSBytes)) (\(app.processCount)p)")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor).opacity(0.8)))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: ConcentricRadius.outer).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(
+            RoundedRectangle(cornerRadius: ConcentricRadius.outer)
+                .stroke(pressure.swapStarvationRisk ? tintColor.opacity(0.38) : Color.primary.opacity(0.08), lineWidth: 1)
         )
     }
 }
@@ -501,6 +561,7 @@ struct WorkspacePoolRow: View {
                 reliefPillMetric(label: "Repo Internal", bytes: relief.totalOffloadableRepoBytes)
                 reliefPillMetric(label: "Build Cache", bytes: relief.internalArtifactBytes)
                 reliefPillMetric(label: "Pkg Store", bytes: relief.internalPackageStoreBytes)
+                reliefPillMetric(label: "Dev Cache", bytes: relief.totalRegeneratableCacheBytes)
                 reliefPillMetric(label: "Agent Sessions", bytes: relief.internalAgentSessionBytes)
             }
 
@@ -512,6 +573,13 @@ struct WorkspacePoolRow: View {
                         Label("Pindahkan Repo Internal ke SSD...", systemImage: "arrow.up.right.square.fill")
                     }
                     .buttonStyle(CapsuleActionButtonStyle(tint: relief.isLowSpace ? .orange : ModuleAccent.drivesGuard.color))
+                }
+
+                if relief.totalRegeneratableCacheBytes > 0 {
+                    Button("Bersihkan Dev Cache (\(DiskSpaceInfo.formatBytes(relief.totalRegeneratableCacheBytes)))") {
+                        viewModel.cleanRegeneratableDevCaches()
+                    }
+                    .buttonStyle(SecondaryCapsuleButtonStyle())
                 }
 
                 Button("Bersihkan Cache...") {
@@ -648,14 +716,30 @@ struct InternalOffloadSheetView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(DiskSpaceInfo.formatBytes(cand.totalBytes))
-                                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                .monospacedDigit()
-                            if cand.buildArtifactBytes > 0 {
-                                Text("Artifact \(DiskSpaceInfo.formatBytes(cand.buildArtifactBytes))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            if !cand.isReadyToOffload && cand.buildArtifactBytes > 0 {
+                                Button("Bersihkan Artifact") {
+                                    viewModel.cleanInternalBuildArtifacts(for: cand.project)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            if cand.activeHolderCount > 0 {
+                                Button("SIGTERM (\(cand.activeHolderCount))") {
+                                    viewModel.terminateInternalRepoHolders(for: cand.project)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(DiskSpaceInfo.formatBytes(cand.totalBytes))
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .monospacedDigit()
+                                if cand.buildArtifactBytes > 0 {
+                                    Text("Artifact \(DiskSpaceInfo.formatBytes(cand.buildArtifactBytes))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }

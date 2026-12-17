@@ -289,6 +289,13 @@ struct CacheArtifactsView: View {
                                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                                     .monospacedDigit()
                                 if st.existsOnDisk {
+                                    if st.sizeBytes > 0 {
+                                        Button("Bersihkan Cache") {
+                                            viewModel.cleanGlobalLegacyStore(manager: st.manager)
+                                        }
+                                        .buttonStyle(SecondaryCapsuleButtonStyle())
+                                        .controlSize(.small)
+                                    }
                                     IconActionButton(systemImage: "folder", tooltip: "Buka di Finder") {
                                         NSWorkspace.shared.open(URL(fileURLWithPath: st.storePath))
                                     }

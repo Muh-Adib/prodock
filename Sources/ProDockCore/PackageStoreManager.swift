@@ -71,7 +71,7 @@ public final class PackageStoreManager: @unchecked Sendable {
             for mgr in PackageManagerKind.allCases {
                 let globalPath = globalLegacyStorePath(for: mgr)
                 let exists = fm.fileExists(atPath: globalPath)
-                let bytes = exists ? ArtifactCleaner.measureDirectoryBytes(at: URL(fileURLWithPath: globalPath), shell: shell) : 0
+                let bytes = exists ? ArtifactCleaner.measureDirectoryBytesWithStatus(at: URL(fileURLWithPath: globalPath), shell: shell, timeout: 45.0).bytes : 0
                 results.append(
                     PackageStoreStatus(
                         manager: mgr,
@@ -94,7 +94,7 @@ public final class PackageStoreManager: @unchecked Sendable {
                 let storePath = coLocatedStorePath(for: pool, manager: mgr)
                 let exists = fm.fileExists(atPath: storePath)
                 let configured = verifyPerVolumeStore(pool: pool, manager: mgr, config: config)
-                let bytes = exists ? ArtifactCleaner.measureDirectoryBytes(at: URL(fileURLWithPath: storePath), shell: shell) : 0
+                let bytes = exists ? ArtifactCleaner.measureDirectoryBytesWithStatus(at: URL(fileURLWithPath: storePath), shell: shell, timeout: 45.0).bytes : 0
                 results.append(
                     PackageStoreStatus(
                         manager: mgr,
@@ -112,6 +112,46 @@ public final class PackageStoreManager: @unchecked Sendable {
         }
 
         return results
+    }
+
+    public func cleanGlobalLegacyStore(
+        manager: PackageManagerKind,
+        processInspector: ProcessInspector = ProcessInspector()
+    ) -> ActionOutcome {
+        let path = globalLegacyStorePath(for: manager)
+        guard fm.fileExists(atPath: path) else {
+            return ActionOutcome(success: true, message: "Store global \(manager.displayName) sudah bersih (tidak ada di \(path)).")
+        }
+
+        let holders = processInspector.inspectActiveHolders(mountPoint: path)
+        if !holders.isEmpty {
+            let names = holders.map { "\($0.command) (PID \($0.pid))" }.joined(separator: ", ")
+            return ActionOutcome(
+                success: false,
+                message: "Pembersihan store \(manager.displayName) dibatalkan: masih dipakai \(names).",
+                blockingHolders: holders
+            )
+        }
+
+        let bytes = ArtifactCleaner.measureDirectoryBytesWithStatus(
+            at: URL(fileURLWithPath: path, isDirectory: true),
+            shell: shell,
+            timeout: 45.0
+        ).bytes
+        do {
+            try fm.removeItem(atPath: path)
+            let formatted = DiskSpaceInfo.formatBytes(bytes)
+            logger.log(
+                level: .info,
+                category: .storage,
+                action: "clean_global_legacy_store",
+                message: "Membersihkan global store \(manager.displayName) (\(formatted)) di \(path)",
+                metadata: ["manager": manager.rawValue, "reclaimed_bytes": "\(bytes)"]
+            )
+            return ActionOutcome(success: true, message: "Store global \(manager.displayName) dibersihkan (\(formatted) dibebaskan).")
+        } catch {
+            return ActionOutcome(success: false, message: "Gagal membersihkan store \(manager.displayName): \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Reversible Per-Volume Configuration

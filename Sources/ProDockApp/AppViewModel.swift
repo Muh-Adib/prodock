@@ -244,6 +244,9 @@ public final class AppViewModel: ObservableObject {
     @Published public var offloadExcludeBuildArtifacts: Bool = true
     @Published public var isOffloadingRepos: Bool = false
 
+    // System RAM & Swap Pressure Guard State (v0.7)
+    @Published public var systemPressure: SystemPressureSnapshot?
+
     // Debug Log Filter State
     @Published public var logFilterLevel: LogLevel? = nil
     @Published public var logFilterCategory: LogCategory? = nil
@@ -269,6 +272,7 @@ public final class AppViewModel: ObservableObject {
     public let checkpointManager: CheckpointManager
     public let sleepGuardManager: SleepGuardManager
     public let internalDiskAdvisor: InternalDiskAdvisor
+    public let pressureMonitor: SystemPressureMonitor
 
     public var onOpenMainWindow: ((SidebarSection) -> Void)?
     public var onQuit: (() -> Void)?
@@ -314,6 +318,7 @@ public final class AppViewModel: ObservableObject {
             processInspector: manager.processInspector,
             logger: logger
         )
+        let pressureMonitor = SystemPressureMonitor()
 
         self.logger = logger
         self.store = store
@@ -335,6 +340,7 @@ public final class AppViewModel: ObservableObject {
         self.checkpointManager = checkpointManager
         self.sleepGuardManager = sleepGuardManager
         self.internalDiskAdvisor = internalDiskAdvisor
+        self.pressureMonitor = pressureMonitor
 
         let loadedConfig = store.loadConfig()
         self.config = loadedConfig
@@ -377,6 +383,8 @@ public final class AppViewModel: ObservableObject {
                 cacheSnapshot: self.cacheSnapshot,
                 sessionIndex: self.sessionIndex
             )
+            let internalFree = initSnaps.first(where: { $0.pool.kind == .internalPool })?.targetSpace?.freeBytes ?? 0
+            self.systemPressure = pressureMonitor.inspect(internalFreeBytes: internalFree)
             self.debugLogs = logger.query(limit: 40)
         }
     }
@@ -520,6 +528,9 @@ public final class AppViewModel: ObservableObject {
                     self.scanRepoIndex()
                 } else if self.internalReliefReport == nil {
                     self.refreshInternalDiskAdvisor()
+                }
+                if self.isForegroundActive || self.systemPressure == nil {
+                    self.refreshSystemPressure()
                 }
             }
         }
@@ -821,6 +832,80 @@ public final class AppViewModel: ObservableObject {
             DispatchQueue.main.async {
                 self?.banner = BannerFeedback(isError: !outcome.success, message: outcome.message)
                 self?.scanCacheAndArtifacts()
+            }
+        }
+    }
+
+    public func cleanGlobalLegacyStore(manager mgr: PackageManagerKind) {
+        let procInspector = manager.processInspector
+        ioQueue.submit(name: "Bersihkan Global Store \(mgr.displayName)") { [pkgStoreManager] in
+            pkgStoreManager.cleanGlobalLegacyStore(manager: mgr, processInspector: procInspector)
+        } completion: { [weak self] outcome in
+            DispatchQueue.main.async {
+                self?.banner = BannerFeedback(isError: !outcome.success, message: outcome.message)
+                self?.scanCacheAndArtifacts()
+                self?.refreshNow(triggerRepoScan: false)
+                self?.refreshInternalDiskAdvisor()
+            }
+        }
+    }
+
+    public func refreshSystemPressure() {
+        let internalFree = internalSnapshot?.targetSpace?.freeBytes ?? 0
+        ioQueue.submit(name: "Inspeksi Tekanan RAM & Swap", silentIfFast: true) { [pressureMonitor] in
+            pressureMonitor.inspect(internalFreeBytes: internalFree)
+        } completion: { [weak self] snap in
+            DispatchQueue.main.async {
+                self?.systemPressure = snap
+            }
+        }
+    }
+
+    public func cleanRegeneratableDevCaches() {
+        let caches = internalReliefReport?.developerCaches.filter(\.safeToCleanDirectly) ?? []
+        guard !caches.isEmpty else { return }
+        ioQueue.submit(name: "Bersihkan Developer Cache") { [internalDiskAdvisor] in
+            internalDiskAdvisor.cleanRegeneratableCaches(items: caches)
+        } completion: { [weak self] outcome in
+            DispatchQueue.main.async {
+                self?.banner = BannerFeedback(isError: !outcome.errors.isEmpty && outcome.deletedCount == 0, message: outcome.summaryMessage)
+                self?.refreshNow(triggerRepoScan: false)
+                self?.refreshInternalDiskAdvisor()
+                self?.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func cleanInternalBuildArtifacts(for project: IndexedProject) {
+        ioQueue.submit(name: "Bersihkan Build Artifact \(project.name)") { [internalDiskAdvisor] in
+            internalDiskAdvisor.cleanInternalProjectBuildArtifacts(project: project)
+        } completion: { [weak self] outcome in
+            DispatchQueue.main.async {
+                self?.banner = BannerFeedback(isError: !outcome.errors.isEmpty && outcome.deletedCount == 0, message: outcome.summaryMessage)
+                self?.refreshInternalDiskAdvisor()
+                self?.scanCacheAndArtifacts()
+                self?.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func terminateInternalRepoHolders(for project: IndexedProject) {
+        let procInspector = manager.processInspector
+        ioQueue.submit(name: "Hentikan Pemegang \(project.name)") {
+            let holders = procInspector.inspectActiveHolders(mountPoint: project.physicalPath)
+            let pids = holders.filter(\.isSafeToTerminate).map(\.pid)
+            let signaled = procInspector.gracefulTerminate(pids: pids)
+            return signaled.count
+        } completion: { [weak self] count in
+            DispatchQueue.main.async {
+                self?.banner = BannerFeedback(
+                    isError: count == 0,
+                    message: count > 0
+                        ? "Mengirim SIGTERM ke \(count) proses pemegang '\(project.name)'. Tunggu 1-2 detik lalu klik muat ulang."
+                        : "Tidak ada proses aman yang bisa dihentikan via SIGTERM pada '\(project.name)'."
+                )
+                self?.refreshInternalDiskAdvisor()
+                self?.refreshDebugLogs()
             }
         }
     }

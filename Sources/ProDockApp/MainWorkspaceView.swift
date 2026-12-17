@@ -84,7 +84,7 @@ struct MainWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("ProDock")
                         .font(.subheadline.weight(.bold))
-                    Text("v0.6")
+                    Text("v0.7")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
