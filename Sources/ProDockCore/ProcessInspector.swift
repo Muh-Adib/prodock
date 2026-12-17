@@ -37,51 +37,74 @@ public final class ProcessInspector: @unchecked Sendable {
         onHostVolume: Bool = false,
         ignoreImageHolders: Bool = false
     ) -> [ActiveHolder] {
-        guard !mountPoint.isEmpty, mountPoint != "/" else { return [] }
+        let grouped = inspectActiveHoldersBatch(
+            targets: [(mountPoint: mountPoint, onHostVolume: onHostVolume, ignoreImageHolders: ignoreImageHolders)]
+        )
+        return grouped[mountPoint] ?? []
+    }
+
+    public func inspectActiveHoldersBatch(
+        targets: [(mountPoint: String, onHostVolume: Bool, ignoreImageHolders: Bool)]
+    ) -> [String: [ActiveHolder]] {
+        let validTargets = targets.filter { !$0.mountPoint.isEmpty && $0.mountPoint != "/" }
+        guard !validTargets.isEmpty else { return [:] }
+
         let res = shell.run(executable: "/usr/sbin/lsof", arguments: ["-n", "-w", "-F", "pcn"], timeout: 10.0)
-        guard !res.stdout.isEmpty else { return [] }
+        guard !res.stdout.isEmpty else { return [:] }
 
         let selfPID = getpid()
-        let matches = Self.parseLsofOutput(res.stdout, mountPoint: mountPoint, selfPID: selfPID)
-        if matches.isEmpty { return [] }
+        var matchesByTarget: [(target: (mountPoint: String, onHostVolume: Bool, ignoreImageHolders: Bool), matches: [RawLsofMatch])] = []
+        var unionPIDs = Set<Int32>()
 
-        let pidList = matches.map { String($0.pid) }.joined(separator: ",")
-        let psRes = shell.run(executable: "/bin/ps", arguments: ["-p", pidList, "-o", "pid=,comm=,args="], timeout: 5.0)
+        for target in validTargets {
+            let matches = Self.parseLsofOutput(res.stdout, mountPoint: target.mountPoint, selfPID: selfPID)
+            if !matches.isEmpty {
+                matchesByTarget.append((target, matches))
+                for m in matches { unionPIDs.insert(m.pid) }
+            }
+        }
+        guard !unionPIDs.isEmpty else { return [:] }
+
+        let pidList = unionPIDs.sorted().map(String.init).joined(separator: ",")
+        let psRes = shell.run(executable: "/bin/ps", arguments: ["-p", pidList, "-ww", "-o", "pid=,args="], timeout: 5.0)
         let psInfo = Self.parsePsOutput(psRes.stdout)
 
-        var results: [ActiveHolder] = []
-        for match in matches {
-            let info = psInfo[match.pid]
-            let cmd = info?.command ?? match.command
-            let fullCmd = info?.args ?? cmd
+        var output: [String: [ActiveHolder]] = [:]
+        for entry in matchesByTarget {
+            var results: [ActiveHolder] = []
+            for match in entry.matches {
+                let info = psInfo[match.pid]
+                let cmd = info?.command ?? match.command
+                let fullCmd = info?.args ?? cmd
 
-            if ignoreImageHolders && Self.isDiskImageHelper(command: cmd, fullCommand: fullCmd) {
-                continue
-            }
+                if entry.target.ignoreImageHolders && Self.isDiskImageHelper(command: cmd, fullCommand: fullCmd) {
+                    continue
+                }
 
-            let category = Self.classifyProcess(command: cmd, fullCommand: fullCmd)
-            let safeToTerminate = Self.isSafeToTerminate(pid: match.pid, command: cmd, fullCommand: fullCmd, selfPID: selfPID)
+                let category = Self.classifyProcess(command: cmd, fullCommand: fullCmd)
+                let safeToTerminate = Self.isSafeToTerminate(pid: match.pid, command: cmd, fullCommand: fullCmd, selfPID: selfPID)
 
-            results.append(
-                ActiveHolder(
-                    pid: match.pid,
-                    command: cmd,
-                    fullCommand: fullCmd,
-                    samplePath: match.samplePath,
-                    inferredProject: match.inferredProject,
-                    category: category,
-                    onHostVolume: onHostVolume,
-                    isSafeToTerminate: safeToTerminate
+                results.append(
+                    ActiveHolder(
+                        pid: match.pid,
+                        command: cmd,
+                        fullCommand: fullCmd,
+                        samplePath: match.samplePath,
+                        inferredProject: match.inferredProject,
+                        category: category,
+                        onHostVolume: entry.target.onHostVolume,
+                        isSafeToTerminate: safeToTerminate
+                    )
                 )
-            )
-        }
-
-        return results.sorted {
-            if $0.category != $1.category {
-                return $0.category == .agentOrCoding
             }
-            return $0.pid < $1.pid
+            output[entry.target.mountPoint] = results.sorted {
+                if $0.category != $1.category {
+                    return $0.category == .agentOrCoding
+                }
+                return $0.pid < $1.pid
+            }
         }
+        return output
     }
 
     public func readLocks(in locksDirectory: URL) -> (mountLockActive: Bool, writerLocks: [WriterLock]) {
@@ -279,11 +302,20 @@ public final class ProcessInspector: @unchecked Sendable {
         for line in output.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
-            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
-            guard parts.count >= 2, let pid = Int32(parts[0]) else { continue }
-            let comm = URL(fileURLWithPath: String(parts[1])).lastPathComponent
-            let args = parts.count >= 3 ? String(parts[2]) : comm
-            map[pid] = (comm, args)
+            let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
+            let rest = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            guard !rest.isEmpty else { continue }
+
+            let comm: String
+            if let appRange = rest.range(of: ".app/Contents/") {
+                let beforeApp = String(rest[..<appRange.lowerBound])
+                comm = URL(fileURLWithPath: beforeApp).lastPathComponent
+            } else {
+                let firstToken = String(rest.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace }).first ?? Substring(rest))
+                comm = URL(fileURLWithPath: firstToken).lastPathComponent
+            }
+            map[pid] = (comm, rest)
         }
         return map
     }

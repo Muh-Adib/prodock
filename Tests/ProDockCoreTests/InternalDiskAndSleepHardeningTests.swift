@@ -442,4 +442,165 @@ struct InternalDiskAndSleepHardeningTests {
         #expect(report.pools[0].dirtyProjectCount == 1)
         #expect(report.withinBudget == true)
     }
+
+    @Test("ProcessInspector mengurai ps args penuh tanpa terpotong meski ada spasi nama aplikasi")
+    func processInspectorParsesUntruncatedPsArgsWithSpaces() {
+        let sample = """
+        20551 /Applications/Antigravity IDE.app/Contents/Frameworks/Antigravity IDE Helper (Renderer).app/Contents/MacOS/Antigravity IDE Helper (Renderer) --type=renderer
+        80114 /opt/homebrew/bin/uv tool uvx git+https://github.com/example/repo
+        90001 /usr/local/bin/claude --resume session-1
+        """
+
+        let parsed = ProcessInspector.parsePsOutput(sample)
+        #expect(parsed[20551]?.command == "Antigravity IDE")
+        #expect(parsed[80114]?.command == "uv")
+        #expect(parsed[90001]?.command == "claude")
+        #expect(
+            ProcessInspector.isSuspendableCLIProcess(
+                pid: 20551,
+                command: parsed[20551]!.command,
+                fullCommand: parsed[20551]!.args,
+                selfPID: 999
+            ) == false
+        )
+        #expect(
+            ProcessInspector.isSuspendableCLIProcess(
+                pid: 90001,
+                command: parsed[90001]!.command,
+                fullCommand: parsed[90001]!.args,
+                selfPID: 999
+            ) == true
+        )
+    }
+
+    @Test("CheckpointManager menduplikasi-nol tree yang sama dan memangkas ref lama")
+    func checkpointManagerDeduplicatesUnchangedTreeAndPrunesOldRefs() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("prodock-dedup-\(UUID().uuidString)", isDirectory: true)
+        let repoURL = tempRoot.appendingPathComponent("dedup-repo", isDirectory: true)
+        try fm.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let shell = ShellRunner.shared
+        #expect(shell.run(executable: "/usr/bin/git", arguments: ["-C", repoURL.path, "init", "-b", "main"], timeout: 5.0).exitCode == 0)
+        #expect(shell.run(executable: "/usr/bin/git", arguments: ["-C", repoURL.path, "config", "user.email", "t@prodock.local"], timeout: 5.0).exitCode == 0)
+        #expect(shell.run(executable: "/usr/bin/git", arguments: ["-C", repoURL.path, "config", "user.name", "Test"], timeout: 5.0).exitCode == 0)
+        try "base\n".write(to: repoURL.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        #expect(shell.run(executable: "/usr/bin/git", arguments: ["-C", repoURL.path, "add", "app.txt"], timeout: 5.0).exitCode == 0)
+        #expect(shell.run(executable: "/usr/bin/git", arguments: ["-C", repoURL.path, "commit", "-m", "init"], timeout: 5.0).exitCode == 0)
+
+        try "dirty-v1\n".write(to: repoURL.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        let mgr = CheckpointManager(shell: shell, logger: DebugLogger(logsDirectory: tempRoot.appendingPathComponent("logs")))
+        let proj = IndexedProject(
+            id: "dedup-1",
+            name: "dedup-repo",
+            storagePoolID: UUID(),
+            storagePoolName: "DevSSD",
+            isExternal: true,
+            physicalPath: repoURL.path,
+            workspaceProjectionPath: repoURL.path,
+            dirtyFileCount: 1
+        )
+
+        let first = mgr.createHiddenCheckpoint(project: proj, reason: "sweep-1", keepLatestCount: 3)
+        #expect(first != nil)
+        #expect(first?.reusedExisting == false)
+
+        let second = mgr.createHiddenCheckpoint(project: proj, reason: "sweep-2", keepLatestCount: 3)
+        #expect(second != nil)
+        #expect(second?.reusedExisting == true)
+        #expect(second?.refName == first?.refName)
+        #expect(mgr.listCheckpoints(project: proj, limit: 10).count == 1)
+
+        // Buat 5 perubahan berbeda -> hanya 3 ref terbaru yang boleh tersisa
+        for step in 2...6 {
+            try "dirty-v\(step)\n".write(to: repoURL.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+            Thread.sleep(forTimeInterval: 0.05)
+            let nextRec = mgr.createHiddenCheckpoint(project: proj, reason: "sweep-\(step)", keepLatestCount: 3)
+            #expect(nextRec != nil)
+            #expect(nextRec?.reusedExisting == false)
+        }
+        #expect(mgr.listCheckpoints(project: proj, limit: 10).count == 3)
+    }
+
+    @Test("SleepGuard jalur cepat pre-warmed tidak memanggil git saat tidur dan selesai di bawah 200 ms")
+    func sleepGuardSubSecondPrewarmedSleepSkipsInlineGitAndAttachesCachedRefs() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("prodock-sg-fast-\(UUID().uuidString)", isDirectory: true)
+        let extMount = tempRoot.appendingPathComponent("ExtSSD", isDirectory: true)
+        try fm.createDirectory(at: extMount.appendingPathComponent("Code/fast-app/.git"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let trackingShell = OrderTrackingShell()
+        let store = StoragePoolStore(baseDirectory: tempRoot)
+        let logger = DebugLogger(logsDirectory: tempRoot.appendingPathComponent("logs"))
+        let storageManager = StoragePoolManager(store: store, shell: trackingShell, logger: logger)
+        let ckptManager = CheckpointManager(shell: trackingShell, logger: logger)
+        let spySignal = SpySleepSignalSender()
+
+        let pool = StoragePool(
+            name: "ExtSSD",
+            kind: .directExternal,
+            hostVolumeUUID: "EXT",
+            targetVolumeUUID: "EXT",
+            mountPoint: extMount.path
+        )
+        let dirtyProj = IndexedProject(
+            id: "fast-1",
+            name: "fast-app",
+            storagePoolID: pool.id,
+            storagePoolName: pool.name,
+            isExternal: true,
+            physicalPath: extMount.appendingPathComponent("Code/fast-app").path,
+            workspaceProjectionPath: extMount.appendingPathComponent("Code/fast-app").path,
+            dirtyFileCount: 4
+        )
+        let holders = [
+            ActiveHolder(
+                pid: 9201,
+                command: "claude",
+                fullCommand: "/usr/local/bin/claude",
+                samplePath: extMount.path,
+                inferredProject: "fast-app",
+                category: .agentOrCoding,
+                isSafeToTerminate: true
+            )
+        ]
+        let snap = StoragePoolSnapshot(
+            pool: pool,
+            phase: .readyBusy,
+            hostConnected: true,
+            hostMountPoint: extMount.path,
+            targetMounted: true,
+            activeHolders: holders,
+            statusMessage: "Busy"
+        )
+
+        let sg = SleepGuardManager(
+            stateFileURL: tempRoot.appendingPathComponent("sg.json"),
+            storageManager: storageManager,
+            checkpointManager: ckptManager,
+            processInspector: ProcessInspector(),
+            signalSender: spySignal,
+            logger: logger
+        )
+        sg.recordPrewarmedCheckpoints(refsByPoolID: [pool.id: ["refs/prodock/checkpoints/20261217-prewarm-a1b2c3"]])
+
+        let t0 = Date()
+        let states = sg.prepareForSleep(
+            pools: [pool],
+            projects: [dirtyProj],
+            snapshots: [snap],
+            budgetSeconds: 1.5,
+            runInlineCheckpoints: false
+        )
+        let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+
+        #expect(states.count == 1)
+        #expect(states[0].suspendedPIDs == [9201])
+        #expect(states[0].checkpointRefs == ["refs/prodock/checkpoints/20261217-prewarm-a1b2c3"])
+        #expect(spySignal.calls.contains(SpySleepSignalSender.Call(pid: 9201, signal: SIGSTOP)))
+        #expect(!trackingShell.commands.contains(where: { $0.contains("/usr/bin/git") }))
+        #expect(elapsedMs < 200)
+    }
 }

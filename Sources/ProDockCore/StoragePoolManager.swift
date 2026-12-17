@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public final class StoragePoolManager: @unchecked Sendable {
     public let store: StoragePoolStore
@@ -79,78 +80,128 @@ public final class StoragePoolManager: @unchecked Sendable {
 
     // MARK: - Inspect
 
-    public func inspect(pool: StoragePool) -> StoragePoolSnapshot {
-        if pool.kind == .internalPool {
-            let space = diskInspector.fileSystemSpace(at: "/")
-            let low = space.map { $0.freePercent < Double(pool.minFreeSpacePercent) } ?? false
-            let msg = low
-                ? "Peringatan: ruang bebas internal di bawah \(pool.minFreeSpacePercent)%"
-                : "Disk internal siap digunakan"
-            return StoragePoolSnapshot(
-                pool: pool,
-                phase: .readyIdle,
-                hostConnected: true,
-                hostMountPoint: "/",
-                hostSpace: space,
-                targetMounted: true,
-                targetDevice: "/",
-                targetSpace: space,
-                statusMessage: msg
-            )
-        }
+    public func inspectAll(pools: [StoragePool], includeHolders: Bool = true) -> [StoragePoolSnapshot] {
+        var holderTargets: [(mountPoint: String, onHostVolume: Bool, ignoreImageHolders: Bool)] = []
+        var partial: [(pool: StoragePool, hostInfo: DiskInfoRecord?, hostConnected: Bool, hostMountPoint: String?, hostSpace: DiskSpaceInfo?, targetMounted: Bool, targetDevice: String?, targetSpace: DiskSpaceInfo?, collisionMessage: String?)] = []
 
-        let locksDir = store.legacyDevSSDDirectory.appendingPathComponent("locks", isDirectory: true)
-        let locksResult: (mountLockActive: Bool, writerLocks: [WriterLock]) = pool.legacyDevSSDAdaptor
-            ? processInspector.readLocks(in: locksDir)
-            : (mountLockActive: false, writerLocks: [])
-
-        let maint = readMaintenance(for: pool)
-        let hostInfo = diskInspector.diskInfo(for: pool.hostVolumeUUID)
-        let hostConnected = (hostInfo != nil && !(hostInfo?.mountPoint.isEmpty ?? true))
-        let hostMountPoint = hostConnected ? hostInfo?.mountPoint : nil
-        let hostSpace = hostMountPoint.flatMap { diskInspector.fileSystemSpace(at: $0) }
-
-        var targetMounted = false
-        var targetDevice: String?
-        var targetSpace: DiskSpaceInfo?
-        var collisionMessage: String?
-
-        if pool.kind == .directExternal {
-            if hostConnected, let mp = hostMountPoint {
-                targetMounted = true
-                targetDevice = hostInfo.map { "/dev/\($0.deviceIdentifier)" }
-                targetSpace = hostSpace ?? diskInspector.fileSystemSpace(at: mp)
+        for pool in pools {
+            if pool.kind == .internalPool {
+                partial.append((pool, nil, true, "/", nil, true, "/", diskInspector.fileSystemSpace(at: "/"), nil))
+                continue
             }
-        } else {
-            if let dev = diskInspector.mountedDevice(at: pool.mountPoint) {
-                if let devInfo = diskInspector.diskInfo(for: dev),
-                   devInfo.volumeUUID == pool.targetVolumeUUID {
+
+            let hostInfo = diskInspector.diskInfo(for: pool.hostVolumeUUID)
+            let hostConnected = (hostInfo != nil && !(hostInfo?.mountPoint.isEmpty ?? true))
+            let hostMountPoint = hostConnected ? hostInfo?.mountPoint : nil
+            let hostSpace = hostMountPoint.flatMap { diskInspector.fileSystemSpace(at: $0) }
+
+            var targetMounted = false
+            var targetDevice: String?
+            var targetSpace: DiskSpaceInfo?
+            var collisionMessage: String?
+
+            if pool.kind == .directExternal {
+                if hostConnected, let mp = hostMountPoint {
                     targetMounted = true
-                    targetDevice = dev
-                    targetSpace = diskInspector.fileSystemSpace(at: pool.mountPoint)
-                } else {
-                    collisionMessage = "Mountpoint \(pool.mountPoint) dipakai volume lain (\(dev))"
+                    targetDevice = hostInfo.map { "/dev/\($0.deviceIdentifier)" }
+                    targetSpace = hostSpace ?? diskInspector.fileSystemSpace(at: mp)
+                }
+            } else {
+                if let dev = diskInspector.mountedDevice(at: pool.mountPoint) {
+                    if let devInfo = diskInspector.diskInfo(for: dev),
+                       devInfo.volumeUUID == pool.targetVolumeUUID {
+                        targetMounted = true
+                        targetDevice = dev
+                        targetSpace = diskInspector.fileSystemSpace(at: pool.mountPoint)
+                    } else {
+                        collisionMessage = "Mountpoint \(pool.mountPoint) dipakai volume lain (\(dev))"
+                    }
+                }
+                if collisionMessage == nil, let col = diskInspector.detectMountCollision(for: pool.mountPoint) {
+                    collisionMessage = "Terdeteksi mount collision di \(col)"
                 }
             }
-            if collisionMessage == nil, let col = diskInspector.detectMountCollision(for: pool.mountPoint) {
-                collisionMessage = "Terdeteksi mount collision di \(col)"
+
+            if includeHolders {
+                if targetMounted {
+                    holderTargets.append((mountPoint: pool.mountPoint, onHostVolume: false, ignoreImageHolders: false))
+                }
+                if pool.kind == .backingImage, let hmp = hostMountPoint {
+                    holderTargets.append((mountPoint: hmp, onHostVolume: true, ignoreImageHolders: true))
+                }
             }
+
+            partial.append((pool, hostInfo, hostConnected, hostMountPoint, hostSpace, targetMounted, targetDevice, targetSpace, collisionMessage))
         }
 
-        let targetHolders = targetMounted
-            ? processInspector.inspectActiveHolders(mountPoint: pool.mountPoint, onHostVolume: false)
-            : []
+        let holdersByMount = includeHolders ? processInspector.inspectActiveHoldersBatch(targets: holderTargets) : [:]
+        let locksDir = store.legacyDevSSDDirectory.appendingPathComponent("locks", isDirectory: true)
 
-        let hostHolders: [ActiveHolder]
-        if pool.kind == .backingImage, let hmp = hostMountPoint {
-            hostHolders = processInspector.inspectActiveHolders(
-                mountPoint: hmp,
-                onHostVolume: true,
-                ignoreImageHolders: true
+        return partial.map { item in
+            let pool = item.pool
+            if pool.kind == .internalPool {
+                let space = item.targetSpace
+                let low = space.map { $0.freePercent < Double(pool.minFreeSpacePercent) } ?? false
+                let msg = low
+                    ? "Peringatan: ruang bebas internal di bawah \(pool.minFreeSpacePercent)%"
+                    : "Disk internal siap digunakan"
+                return StoragePoolSnapshot(
+                    pool: pool,
+                    phase: .readyIdle,
+                    hostConnected: true,
+                    hostMountPoint: "/",
+                    hostSpace: space,
+                    targetMounted: true,
+                    targetDevice: "/",
+                    targetSpace: space,
+                    statusMessage: msg
+                )
+            }
+
+            let locksResult: (mountLockActive: Bool, writerLocks: [WriterLock]) = pool.legacyDevSSDAdaptor
+                ? processInspector.readLocks(in: locksDir)
+                : (mountLockActive: false, writerLocks: [])
+            let maint = readMaintenance(for: pool)
+            let targetHolders = item.targetMounted ? (holdersByMount[pool.mountPoint] ?? []) : []
+            let hostHolders = (pool.kind == .backingImage && item.hostMountPoint != nil)
+                ? (holdersByMount[item.hostMountPoint!] ?? [])
+                : []
+
+            return finalizeSnapshot(
+                pool: pool,
+                hostConnected: item.hostConnected,
+                hostMountPoint: item.hostMountPoint,
+                hostSpace: item.hostSpace,
+                targetMounted: item.targetMounted,
+                targetDevice: item.targetDevice,
+                targetSpace: item.targetSpace,
+                collisionMessage: item.collisionMessage,
+                targetHolders: targetHolders,
+                hostHolders: hostHolders,
+                locksResult: locksResult,
+                maint: maint
             )
-        } else {
-            hostHolders = []
         }
+    }
+
+    public func inspect(pool: StoragePool) -> StoragePoolSnapshot {
+        inspectAll(pools: [pool], includeHolders: true).first!
+    }
+
+    private func finalizeSnapshot(
+        pool: StoragePool,
+        hostConnected: Bool,
+        hostMountPoint: String?,
+        hostSpace: DiskSpaceInfo?,
+        targetMounted: Bool,
+        targetDevice: String?,
+        targetSpace: DiskSpaceInfo?,
+        collisionMessage: String?,
+        targetHolders: [ActiveHolder],
+        hostHolders: [ActiveHolder],
+        locksResult: (mountLockActive: Bool, writerLocks: [WriterLock]),
+        maint: (mode: String, reason: String, seenAbsent: Bool)?
+    ) -> StoragePoolSnapshot {
 
         stateLock.lock()
         let wasConnected = previousConnectedByID[pool.id] ?? hostConnected
@@ -244,6 +295,8 @@ public final class StoragePoolManager: @unchecked Sendable {
         imageOnly: Bool = false,
         reason: String = "safe eject via ProDock"
     ) -> ActionOutcome {
+        diskInspector.invalidateCache()
+        defer { diskInspector.invalidateCache() }
         if pool.kind == .internalPool {
             logger.log(
                 level: .warn,
@@ -475,6 +528,8 @@ public final class StoragePoolManager: @unchecked Sendable {
         if pool.kind == .internalPool {
             return ActionOutcome(success: true, message: "Internal Mac Storage Pool selalu ter-mount.")
         }
+        diskInspector.invalidateCache()
+        defer { diskInspector.invalidateCache() }
 
         if pool.legacyDevSSDAdaptor && FileManager.default.isExecutableFile(atPath: legacyCLIPath()) {
             var args = ["mount"]
@@ -516,6 +571,7 @@ public final class StoragePoolManager: @unchecked Sendable {
         }
 
         if auto, let maint = readMaintenance(for: pool) {
+            diskInspector.invalidateCache()
             if maint.mode == "eject-physical" {
                 let hostInfo = diskInspector.diskInfo(for: pool.hostVolumeUUID)
                 let hostMounted = hostInfo != nil && !(hostInfo?.mountPoint.isEmpty ?? true)
@@ -661,6 +717,7 @@ public final class StoragePoolManager: @unchecked Sendable {
 
     public func runHealthCheck(pool: StoragePool) -> HealthCheckResult {
         clearVerificationFlag(for: pool.id)
+        diskInspector.invalidateCache()
 
         if pool.kind == .internalPool {
             let space = diskInspector.fileSystemSpace(at: "/")
@@ -737,14 +794,25 @@ public final class StoragePoolManager: @unchecked Sendable {
         )
     }
 
-    public func flushAllBuffers() {
-        _ = shell.run(executable: "/bin/sync", arguments: [], timeout: 10.0)
+    public func flushBuffers(mountPoints: [String] = [], syncTimeout: TimeInterval = 1.5) {
+        for mp in mountPoints where !mp.isEmpty {
+            let fd = Darwin.open(mp, O_RDONLY)
+            if fd >= 0 {
+                _ = Darwin.fcntl(fd, F_FULLFSYNC)
+                Darwin.close(fd)
+            }
+        }
+        _ = shell.run(executable: "/bin/sync", arguments: [], timeout: syncTimeout)
         logger.log(
             level: .info,
             category: .sleepGuard,
             action: "flush_buffers_before_sleep",
-            message: "Menjalankan sync buffer tulis sebelum sistem tidur"
+            message: "Menjalankan F_FULLFSYNC (\(mountPoints.count) volume) & sync terbatas (\(Int(syncTimeout * 1000)) ms)"
         )
+    }
+
+    public func flushAllBuffers() {
+        flushBuffers(mountPoints: [], syncTimeout: 1.5)
     }
 
     public func clearVerificationFlag(for id: UUID) {

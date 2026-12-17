@@ -38,7 +38,7 @@ private func printUsage() {
       prodock context sessions scan
       prodock context sessions search <query> [--project NAME]
       prodock context sessions archive --older-than <days> --to <pool> [--apply]
-      prodock checkpoint create <project> | list <project>
+      prodock checkpoint create <project> | list <project> | sweep
       prodock sleep-guard status | drill
       prodock logs [--tail N] [--level debug|info|warn|error] [--pool NAME]
       prodock help
@@ -195,7 +195,7 @@ case "disk":
         exit(2)
     }
     let config = store.loadConfig()
-    let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+    let snaps = manager.inspectAll(pools: config.storagePools.filter(\.enabled), includeHolders: true)
     let idx = repoStore.load().projects.isEmpty ? repoIndexer.scanAll(config: config, poolSnapshots: snaps) : repoStore.load()
     let cacheSnap = cacheStore.load()
     let sessIdx = sessionIndexer.loadIndex()
@@ -260,8 +260,10 @@ case "status":
     print("  Pre-Flight  : \(report.isAllReady ? "SIAP (git + gh aktif)" : "PERLU PERHATIAN (jalankan 'prodock preflight')")")
     print("  Workspace   : \(config.workspaceRoot) (Stale >= \(config.staleThresholdDays) hari)")
     print("  Storage Pools:")
-    for pool in config.storagePools where pool.enabled {
-        let snap = manager.inspect(pool: pool)
+    let enabledPools = config.storagePools.filter(\.enabled)
+    let snaps = manager.inspectAll(pools: enabledPools, includeHolders: true)
+    for snap in snaps {
+        let pool = snap.pool
         let spaceStr = snap.targetSpace.map {
             "bebas \(DiskSpaceInfo.formatBytes($0.freeBytes))/\(DiskSpaceInfo.formatBytes($0.totalBytes))"
         } ?? "-"
@@ -566,8 +568,19 @@ case "triage":
 
 case "checkpoint":
     let sub = args.count >= 2 ? args[1] : "list"
+    if sub == "sweep" {
+        let config = store.loadConfig()
+        let snaps = manager.inspectAll(pools: config.storagePools.filter(\.enabled), includeHolders: false)
+        let idx = repoStore.load().projects.isEmpty ? repoIndexer.scanAll(config: config, poolSnapshots: snaps) : repoStore.load()
+        let report = checkpointManager.sweepDirtyProjects(projects: idx.projects, reason: "manual-sweep", keepLatestCount: 5)
+        sleepGuardManager.recordPrewarmedCheckpoints(refsByPoolID: report.refsByPoolID)
+        print(report.summaryMessage)
+        print("  Dilewati bersih: \(report.skippedCleanCount), Gagal: \(report.failedCount)")
+        exit(report.failedCount == 0 ? 0 : 1)
+    }
+
     guard args.count >= 3 else {
-        fputs("Pemakaian: prodock checkpoint <create|list> <project>\n", stderr)
+        fputs("Pemakaian: prodock checkpoint <create|list> <project> | prodock checkpoint sweep\n", stderr)
         exit(2)
     }
     let idx = repoStore.load()
@@ -604,12 +617,13 @@ case "sleep-guard":
     switch sub {
     case "drill":
         let config = store.loadConfig()
-        let snaps = config.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+        let snaps = manager.inspectAll(pools: config.storagePools.filter(\.enabled), includeHolders: true)
         let idx = repoStore.load()
         let report = sleepGuardManager.runReadinessDrill(
             pools: config.storagePools,
             projects: idx.projects,
-            snapshots: snaps
+            snapshots: snaps,
+            budgetSeconds: 1.5
         )
         print(report.summaryMessage)
         for p in report.pools {

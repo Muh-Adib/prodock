@@ -275,7 +275,9 @@ public final class AppViewModel: ObservableObject {
 
     private var isForegroundActive = false
     private var refreshTimer: Timer?
+    private var checkpointSweepTimer: Timer?
     private var isRefreshing = false
+    private var isSweepingCheckpoints = false
     private var diskEventWorkItem: DispatchWorkItem?
     private var autoMountCooldown: [UUID: Date] = [:]
 
@@ -357,11 +359,12 @@ public final class AppViewModel: ObservableObject {
             if !self.preflight.isAllReady {
                 self.showOnboardingSheet = true
             }
-            startTimer(interval: 20.0)
-            refreshNow(triggerRepoScan: true)
+            startTimer(interval: 60.0)
+            startCheckpointSweepTimer()
+            refreshNow(triggerRepoScan: true, forceHolders: true)
             refreshDebugLogs()
         } else {
-            let initSnaps = loadedConfig.storagePools.filter(\.enabled).map { manager.inspect(pool: $0) }
+            let initSnaps = manager.inspectAll(pools: loadedConfig.storagePools.filter(\.enabled), includeHolders: true)
             self.snapshots = initSnaps
             self.contextAudits = loadedIndex.projects.prefix(12).map { contextManager.auditProject(project: $0) }
             if let first = loadedIndex.projects.first {
@@ -467,9 +470,9 @@ public final class AppViewModel: ObservableObject {
 
     public func setForegroundActive(_ active: Bool) {
         isForegroundActive = active
-        startTimer(interval: active ? 5.0 : 20.0)
+        startTimer(interval: active ? 8.0 : 60.0)
         if active {
-            refreshNow(triggerRepoScan: false)
+            refreshNow(triggerRepoScan: false, forceHolders: true)
             refreshDebugLogs()
         }
     }
@@ -483,15 +486,28 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func refreshNow(triggerRepoScan: Bool = false) {
+    private func startCheckpointSweepTimer() {
+        checkpointSweepTimer?.invalidate()
+        checkpointSweepTimer = Timer.scheduledTimer(withTimeInterval: 600.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.sweepBackgroundCheckpoints()
+            }
+        }
+    }
+
+    public func refreshNow(triggerRepoScan: Bool = false, forceHolders: Bool = false) {
         guard !isRefreshing else { return }
         isRefreshing = true
         let loaded = store.loadConfig()
         self.config = loaded
         let enabledPools = loaded.storagePools.filter(\.enabled)
+        let includeHolders = isForegroundActive || forceHolders || triggerRepoScan
 
-        ioQueue.submit(name: "Inspeksi Storage Pools") { [manager] in
-            enabledPools.map { manager.inspect(pool: $0) }
+        ioQueue.submit(
+            name: "Inspeksi Storage Pools",
+            silentIfFast: !triggerRepoScan && !forceHolders
+        ) { [manager] in
+            manager.inspectAll(pools: enabledPools, includeHolders: includeHolders)
         } completion: { [weak self] newSnapshots in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -530,7 +546,27 @@ public final class AppViewModel: ObservableObject {
                     self.selectedProjectID = updatedIndex.projects.first?.id
                 }
                 self.refreshInternalDiskAdvisor()
+                self.sweepBackgroundCheckpoints()
                 self.refreshDebugLogs()
+            }
+        }
+    }
+
+    public func sweepBackgroundCheckpoints() {
+        guard !isSweepingCheckpoints else { return }
+        let mountedExtIDs = Set(snapshots.filter { $0.pool.kind != .internalPool && $0.targetMounted }.map(\.pool.id))
+        let targets = repoIndex.projects.filter { $0.isExternal && mountedExtIDs.contains($0.storagePoolID) && $0.projectionStatus != .offline }
+        guard !targets.isEmpty else { return }
+
+        isSweepingCheckpoints = true
+        ioQueue.submit(name: "Background Checkpoint Sweep", silentIfFast: true) { [checkpointManager, sleepGuardManager] in
+            let report = checkpointManager.sweepDirtyProjects(projects: targets, reason: "auto-idle", keepLatestCount: 5)
+            sleepGuardManager.recordPrewarmedCheckpoints(refsByPoolID: report.refsByPoolID)
+            return report
+        } completion: { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.isSweepingCheckpoints = false
+                self?.refreshDebugLogs()
             }
         }
     }
@@ -870,10 +906,12 @@ public final class AppViewModel: ObservableObject {
 
             let enabled = loaded.storagePools.filter(\.enabled)
             let immutableEligibleIDs = eligibleAutoMountIDs
-            self.ioQueue.submit(name: "Sinkronisasi Event Disk") { [manager, repoIndexer, sleepGuardManager] in
+            self.ioQueue.submit(name: "Sinkronisasi Event Disk") { [manager, diskInspector, repoIndexer, sleepGuardManager] in
+                diskInspector.invalidateCache()
+                let initialSnaps = manager.inspectAll(pools: enabled, includeHolders: true)
                 var updatedSnapshots: [StoragePoolSnapshot] = []
-                for pool in enabled {
-                    var snap = manager.inspect(pool: pool)
+                for var snap in initialSnaps {
+                    let pool = snap.pool
                     if snap.needsVerification {
                         DispatchQueue.main.async {
                             notifyHandler(
@@ -905,6 +943,7 @@ public final class AppViewModel: ObservableObject {
                     self?.snapshots = triple.0
                     self?.repoIndex = triple.1
                     self?.sleepGuardStates = triple.2
+                    self?.sweepBackgroundCheckpoints()
                     self?.refreshDebugLogs()
                 }
             }
@@ -913,21 +952,22 @@ public final class AppViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
-    public func handleWillSleepSynchronously(budgetSeconds: TimeInterval = 3.5) {
+    public func handleWillSleepSynchronously(budgetSeconds: TimeInterval = 1.5) {
         sleepSessionActive = true
         detachedPoolIDsDuringSleep.removeAll()
         _ = sleepGuardManager.prepareForSleep(
             pools: config.storagePools,
             projects: repoIndex.projects,
             snapshots: snapshots,
-            budgetSeconds: budgetSeconds
+            budgetSeconds: budgetSeconds,
+            runInlineCheckpoints: false
         )
         sleepGuardStates = sleepGuardManager.currentStates()
         refreshDebugLogs()
     }
 
     public func handleWillSleep() {
-        handleWillSleepSynchronously(budgetSeconds: 3.5)
+        handleWillSleepSynchronously(budgetSeconds: 1.5)
     }
 
     public func runSleepGuardDrill() {
@@ -938,7 +978,8 @@ public final class AppViewModel: ObservableObject {
             sleepGuardManager.runReadinessDrill(
                 pools: currentPools,
                 projects: currentProjects,
-                snapshots: currentSnaps
+                snapshots: currentSnaps,
+                budgetSeconds: 1.5
             )
         } completion: { [weak self] report in
             DispatchQueue.main.async {

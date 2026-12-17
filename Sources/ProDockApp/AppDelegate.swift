@@ -285,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.viewModel.handleWillSleepSynchronously(budgetSeconds: 3.5)
+                self?.viewModel.handleWillSleepSynchronously(budgetSeconds: 1.5)
             }
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in

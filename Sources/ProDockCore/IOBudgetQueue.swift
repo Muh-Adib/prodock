@@ -28,6 +28,7 @@ public final class IOBudgetQueue: @unchecked Sendable {
     public func submit<T: Sendable>(
         name: String,
         poolName: String? = nil,
+        silentIfFast: Bool = false,
         work: @escaping @Sendable () -> T,
         completion: (@Sendable (T) -> Void)? = nil
     ) {
@@ -38,7 +39,7 @@ public final class IOBudgetQueue: @unchecked Sendable {
             let start = Date()
             let result = work()
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            self.endJob(name: name, poolName: poolName, elapsedMs: elapsedMs)
+            self.endJob(name: name, poolName: poolName, elapsedMs: elapsedMs, silentIfFast: silentIfFast)
             completion?(result)
         }
     }
@@ -78,7 +79,7 @@ public final class IOBudgetQueue: @unchecked Sendable {
         cb?(state)
     }
 
-    private func endJob(name: String, poolName: String?, elapsedMs: Int) {
+    private func endJob(name: String, poolName: String?, elapsedMs: Int, silentIfFast: Bool = false) {
         lock.lock()
         activeJobName = nil
         completedCount += 1
@@ -86,14 +87,16 @@ public final class IOBudgetQueue: @unchecked Sendable {
         let cb = onStateChange
         lock.unlock()
 
-        logger.log(
-            level: .debug,
-            category: .ioBudget,
-            action: "io_job_complete",
-            message: "Tugas serial '\(name)' selesai dalam \(elapsedMs) ms",
-            poolName: poolName,
-            metadata: ["duration_ms": "\(elapsedMs)"]
-        )
+        if !(silentIfFast && elapsedMs < 1000) {
+            logger.log(
+                level: .debug,
+                category: .ioBudget,
+                action: "io_job_complete",
+                message: "Tugas serial '\(name)' selesai dalam \(elapsedMs) ms",
+                poolName: poolName,
+                metadata: ["duration_ms": "\(elapsedMs)"]
+            )
+        }
         cb?(state)
     }
 }

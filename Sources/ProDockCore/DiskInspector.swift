@@ -36,9 +36,18 @@ public struct AttachedImageRecord: Equatable, Sendable {
 public final class DiskInspector: @unchecked Sendable {
     public static let apfsHint = "41504653-0000-11AA-AA11-00306543ECAC"
     private let shell: ShellRunning
+    private let cacheLock = NSLock()
+    private var infoCache: [String: (record: DiskInfoRecord, fetchedAt: Date)] = [:]
+    private let cacheTTL: TimeInterval = 30.0
 
     public init(shell: ShellRunning = ShellRunner.shared) {
         self.shell = shell
+    }
+
+    public func invalidateCache() {
+        cacheLock.lock()
+        infoCache.removeAll()
+        cacheLock.unlock()
     }
 
     public func discoverExternalDrives() -> [PhysicalDriveCandidate] {
@@ -103,7 +112,17 @@ public final class DiskInspector: @unchecked Sendable {
         return candidates.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    public func diskInfo(for identifierOrUUIDOrPath: String) -> DiskInfoRecord? {
+    public func diskInfo(for identifierOrUUIDOrPath: String, useCache: Bool = true) -> DiskInfoRecord? {
+        if useCache {
+            cacheLock.lock()
+            if let entry = infoCache[identifierOrUUIDOrPath],
+               Date().timeIntervalSince(entry.fetchedAt) < cacheTTL {
+                cacheLock.unlock()
+                return entry.record
+            }
+            cacheLock.unlock()
+        }
+
         let res = shell.run(
             executable: "/usr/sbin/diskutil",
             arguments: ["info", "-plist", identifierOrUUIDOrPath],
@@ -127,7 +146,7 @@ public final class DiskInspector: @unchecked Sendable {
         let bus = ((dict["BusProtocol"] as? String) ?? "").lowercased()
         let isDiskImage = bus.contains("disk image") || ((dict["VirtualOrPhysical"] as? String)?.lowercased() == "virtual")
 
-        return DiskInfoRecord(
+        let record = DiskInfoRecord(
             deviceIdentifier: devId,
             volumeName: volName,
             volumeUUID: volUUID,
@@ -140,6 +159,12 @@ public final class DiskInspector: @unchecked Sendable {
             isInternal: internalFlag,
             isDiskImage: isDiskImage
         )
+        if useCache {
+            cacheLock.lock()
+            infoCache[identifierOrUUIDOrPath] = (record, Date())
+            cacheLock.unlock()
+        }
+        return record
     }
 
     public func attachedImages() -> [AttachedImageRecord] {
